@@ -486,6 +486,8 @@ struct PopoverView: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var state: PanelState
     @ObservedObject var updater: Updater
+    /// 菜单栏放不下、自动精简了的时候，"显示设置"页顶上有一句提示
+    @ObservedObject var statusLayout = StatusBarController.LayoutState.shared
     let onOpenDashboard: () -> Void
 
     var body: some View {
@@ -566,6 +568,9 @@ struct PopoverView: View {
 
     private var settingsPane: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let note = statusLayout.note {
+                StatusFitNote(note: note)
+            }
             PanelCard(icon: "menubar.rectangle", tint: .purple, title: "菜单栏显示") {
                 MetricSwitches(settings: settings,
                                extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
@@ -603,6 +608,8 @@ struct PopoverView: View {
                 }
             }
         }
+        // 顶上那句"放不下"的提示出现、消失时面板要重新量高度
+        .onChange(of: statusLayout.note) { _ in state.onLayoutChange?() }
     }
 
     /// 出场动画：面板刚打开时卡片依次浮出来
@@ -629,6 +636,27 @@ struct PopoverView: View {
                 .buttonStyle(SoftButtonStyle())
                 .help("退出 PowerBar")
         }
+    }
+}
+
+/// 菜单栏放不下、自动精简了时的提示（面板和主窗口的"显示设置"里各一条）
+struct StatusFitNote: View {
+    let note: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundColor(.orange)
+                .padding(.top, 1)
+            Text(note + "。想多显示几项，可以少勾几项，或者去掉别的程序的菜单栏图标。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.10)))
     }
 }
 

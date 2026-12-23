@@ -54,6 +54,8 @@ final class DashboardController: NSObject, NSWindowDelegate {
         window.minSize = NSSize(width: 760, height: 600)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
+        // 不让系统代为恢复这个窗口（位置自己记着），免得上次没正常退出时启动被"要不要恢复窗口"的对话框挡住
+        window.isRestorable = false
         window.delegate = self
         let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings, updater: .shared))
         // 不让内容的最小/最大/理想尺寸传给窗口层：窗口的最小尺寸上面已经定了，而且内容每秒都在变，

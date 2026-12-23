@@ -19,6 +19,8 @@ enum DaemonDoctor {
         var errorTail: [String] = []
         /// 最近一次安装日志的最后几行
         var installTail: [String] = []
+        /// 菜单栏项的问题（被用户设成了隐藏）；没有问题时为 nil
+        var menuBarNote: String? = nil
 
         /// 提示条里显示的几行要点：各项检查 + 错误日志的最后几行（结论另起一行显示，这里不重复）
         var brief: String {
@@ -144,6 +146,26 @@ enum DaemonDoctor {
             line("  （没有 install.log：v0.5.3 之前装的，或者从来没装过）")
         }
 
+        // 菜单栏项：屏幕有多宽（带刘海的笔记本上，菜单栏右侧能放图标的地方很小）、正在运行的 PowerBar 收到了哪一档、
+        // 有没有被设成隐藏。这几行只进报告，不进提示条的要点
+        var menuBarNote: String?
+        line("菜单栏项：")
+        if let screen = NSScreen.main {
+            let insets = screen.safeAreaInsets
+            line("  主屏幕宽 \(Int(screen.frame.width)) 点\(insets.left > 0 ? "，带刘海（菜单栏左边可用 \(Int(insets.left)) 点、右边可用 \(Int(insets.right)) 点）" : "")，菜单栏高 \(Int(NSStatusBar.system.thickness)) 点")
+        }
+        let defaults = UserDefaults.standard
+        let level = defaults.integer(forKey: "pb.status.level")
+        let width = defaults.integer(forKey: "pb.status.width")
+        line("  正在运行的 PowerBar 用的是第 \(level) 档（\(level == 0 ? "完整显示" : "菜单栏放不下，已自动精简")）\(width > 0 ? "，宽约 \(width) 点" : "")")
+        if StatusBarController.hiddenByUser {
+            menuBarNote = "菜单栏项被设成了隐藏（在 系统设置 → 控制中心 的「菜单栏」里关掉了，或者按住 ⌘ 把它拖出了菜单栏）：到 系统设置 → 控制中心，在「菜单栏」里把 PowerBar 改回在菜单栏显示。"
+            line("  \(menuBarNote!)")
+        }
+        if (defaults.persistentDomain(forName: "NSGlobalDomain")?["_HIHideMenuBar"] as? Bool) == true {
+            line("  系统开着\"自动隐藏菜单栏\"：鼠标移到屏幕顶边菜单栏才出来")
+        }
+
         // 结论
         let summary: String
         if !appleSilicon {
@@ -168,7 +190,8 @@ enum DaemonDoctor {
             summary = "数据文件在更新，但 App 没有读到新的数据。把这份诊断信息发出来。"
         }
         line("结论：\(summary)")
-        return Report(summary: summary, text: lines.joined(separator: "\n"), checks: checks, errorTail: errorTail, installTail: installTail)
+        return Report(summary: summary, text: lines.joined(separator: "\n"), checks: checks, errorTail: errorTail, installTail: installTail,
+                      menuBarNote: menuBarNote)
     }
 
     /// 跑一个命令，返回退出码和输出

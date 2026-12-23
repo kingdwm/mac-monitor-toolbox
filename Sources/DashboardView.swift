@@ -663,6 +663,8 @@ private struct SettingsCard: View {
     let model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var updater: Updater
+    // 菜单栏放不下、自动精简了的时候，"菜单栏显示"下面有一句提示
+    @ObservedObject var statusLayout = StatusBarController.LayoutState.shared
 
     var body: some View {
         Card(title: "设置", symbol: "gearshape", tint: .gray) {
@@ -670,6 +672,9 @@ private struct SettingsCard: View {
                            extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
                            extraTitle: "功率小曲线",
                            binding: MetricBinding.status)
+            if let note = statusLayout.note {
+                StatusFitNote(note: note)
+            }
             MetricSwitches(settings: settings, title: "悬浮窗显示",
                            extra: Binding(get: { Settings.hudChart }, set: { Settings.hudChart = $0 }),
                            binding: MetricBinding.hud)

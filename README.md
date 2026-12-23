@@ -8,6 +8,7 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 - 快捷面板：分"监控"和"显示设置"两页，读数会滚动、状态灯会呼吸、卡片依次浮出来。
 - 主窗口：功率与频率 / 温度 / 烤机 / 网络四块卡片，带 2 / 10 / 30 分钟时间曲线，以及全部设置。
 - 自动检查更新：有新版本时主窗口、快捷面板、右键菜单里都会提示，点一下自己下载、校验、替换、重启，见[检查更新](#检查更新)。
+- 菜单栏空间不够时自动精简（先去掉标签，再逐项收起读数），不会再整个消失，见[菜单栏放不下时](#菜单栏放不下时)。
 
 ## 界面预览
 
@@ -16,6 +17,10 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 ![菜单栏](Screenshots/menu-bar.png)
 
 ![菜单栏（深色外观）](Screenshots/menu-bar-dark.png)
+
+菜单栏空间不够时自动去掉各格的标签，只留读数（全部打开是 704 点，这样是 447 点；还不够就从网络、内存、整机…往前逐项收起）：
+
+![菜单栏（自动精简）](Screenshots/menu-bar-compact.png)
 
 主窗口（上半部分、下半部分）：
 
@@ -79,6 +84,19 @@ PowerBar 启动 8 秒后会自动问一次 GitHub 上最新的发布版本，之
 - **程序坞图标**：不想占程序坞位置，在设置里关掉"在程序坞显示图标"，就只剩菜单栏。
 - **开机自动启动**：登录后在后台启动，不弹主窗口。
 - **退出**：用右键菜单的「退出 PowerBar」，或者主窗口是当前窗口时按 ⌘Q。面板、右键菜单关着的时候 ⌘Q、⌘H 不起作用，原因见下面[说明](#说明)。
+
+## 菜单栏放不下时
+
+菜单栏项放不下时（带刘海的 MacBook 上，菜单栏右侧能放第三方图标的地方只有三四百点，而完整的一串读数有五六百点），macOS 不裁剪、也不报错，而是把这一项整个挪到屏幕外面——看上去就是 PowerBar 从菜单栏里消失了。v0.5.5 起它会自己发现这件事并按档精简，直到放得下：
+
+1. 去掉功率小曲线；
+2. 去掉各格的标签，只留读数（W 是功率、GHz 是频率、° 是温度，整机和内存各有颜色，照样认得出）；
+3. 从优先级最低的一项开始逐个收起：网络 → 内存 → 整机功率 → 硬盘温度 → GPU 温度 → CPU 温度 → GPU 频率 → CPU 频率 → GPU 功率，功率留到最后；
+4. 实在连一格读数都放不下，就只剩一个按负载变色的小图标，读数点开面板看。
+
+精简了的时候，快捷面板和主窗口的"显示设置"里会有一句"菜单栏放不下，已自动…"。想多显示几项，可以在"菜单栏显示"里少勾几项，或者去掉别的程序的菜单栏图标。切到菜单更短的程序时，它会放开回那个程序下放得下的最宽一档；换了分辨率、插拔显示器、改了"菜单栏显示"里的开关，也会从头再试一遍完整的。
+
+"自动隐藏菜单栏"开着的时候菜单栏本来就藏着，鼠标移到屏幕顶边才出来，这不算放不下。
 
 ## 显示哪些项，自己定
 
@@ -160,7 +178,8 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 3. launchd 里有没有这个服务、启动项文件上有没有下载隔离标记、进程在不在；
 4. `powermetrics` 进程在不在跑；
 5. 数据文件有没有、是不是新的；
-6. 守护进程的运行情况、错误日志的最后几行、`powermetrics` 的原始输出、最近一次安装的日志。
+6. 守护进程的运行情况、错误日志的最后几行、`powermetrics` 的原始输出、最近一次安装的日志；
+7. 菜单栏项：主屏幕的宽度和有没有刘海、正在运行的 PowerBar 收到了哪一档、有没有被设成隐藏。
 
 常见的几种结论：
 
@@ -173,6 +192,15 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 - **都在跑，但没有写出数据**：`powermetrics` 的输出和这台机器的系统版本对不上。报告最后有它的原始输出，照样发出来。
 
 另外几种"没有数据"是正常的，不是故障：笔记本没有整机功率（`PSTR` 只在台式机上有）；M1–M4 的机器读不到逐核心温度（传感器键名不同，这部分还没在那些机型上验证过）；守护进程没在跑时功率和频率是 `—`，但温度、风扇、烤机都不受影响。
+
+## 菜单栏里找不到 PowerBar？
+
+- **菜单栏放不下**：见上面[菜单栏放不下时](#菜单栏放不下时)。v0.5.4 及之前的版本在这种情况下一项都不显示；更新到 v0.5.5 就会自动精简。
+- **被设成了隐藏**：在 系统设置 → 控制中心 的「菜单栏」里把 PowerBar 关掉了，或者不小心按住 ⌘ 把它拖出了菜单栏。回到同一个地方改成在菜单栏显示。
+- **上次没有正常退出**（崩溃、被强杀、断电）：v0.5.4 及之前的版本启动时会被系统的"要不要恢复窗口"对话框卡住，一直不出现；v0.5.5 起这个对话框会被自动选成"不重新打开"。
+- **菜单栏本身是自动隐藏的**：鼠标移到屏幕顶边看。
+
+分不清是哪一种，把 `PowerBar --doctor` 的输出发出来：报告里"菜单栏项"那一节有主屏幕的宽度和有没有刘海、正在运行的 PowerBar 收到了哪一档、有没有被设成隐藏。
 
 ## 开发
 
@@ -197,6 +225,12 @@ build/PowerBar.app/Contents/MacOS/PowerBar --render-about /tmp/about.png   # 把
 build/PowerBar.app/Contents/MacOS/PowerBar --check-update       # 问 GitHub 上最新的版本并打印结果（POWERBAR_UPDATE_CURRENT=0.5.2 可以假装自己是旧版本）
 POWERBAR_SELFTEST=update POWERBAR_UPDATE_CURRENT=0.5.2 /Applications/PowerBar.app/Contents/MacOS/PowerBar   # 调试：把"查到新版本 → 下载 → 校验 → 替换 → 重启"整个走一遍，会真的把这份 App 换成 GitHub 上的版本
 build/PowerBar.app/Contents/MacOS/PowerBar --install-update v0.5.3   # 命令行版：下载指定版本的发布包，校验后把这份 App 换成它并重新打开
+POWERBAR_SELFTEST=status build/PowerBar.app/Contents/MacOS/PowerBar --background   # 调试：每秒报一次菜单栏项的状态（第几档、多宽、窗口在不在屏幕上、前台程序记得放得下哪一档），5 次后退出
+POWERBAR_SELFTEST=status POWERBAR_STATUS_EXTRA_LENGTH=400 build/PowerBar.app/Contents/MacOS/PowerBar --background   # 同上，给每一档人为加上 400 点，在屏幕宽的机器上看"放不下 → 自动精简"（600 点收得更多）
+POWERBAR_RENDER_STATUS_LEVELS=1,2,3,6 POWERBAR_RENDER_SCALE=2 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 5   # 把精简到这几档的菜单栏各渲染一张（/tmp/pb-status-level2.png…）
+POWERBAR_RENDER_FIT_NOTE=1 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 5   # 摆出"菜单栏放不下，已自动精简"的提示条
+POWERBAR_SELFTEST=crash build/PowerBar.app/Contents/MacOS/PowerBar   # 调试：启动 2 秒后故意崩溃，用来看下一次启动时系统的"要不要恢复窗口"对话框会不会被自动关掉
+POWERBAR_DEBUG=1 build/PowerBar.app/Contents/MacOS/PowerBar --background   # 往 stderr 打印启动走到哪一步（applicationWillFinishLaunching / 有没有被对话框挡住 / applicationDidFinishLaunching）
 POWERBAR_CARDS=power,temp build/PowerBar.app/Contents/MacOS/PowerBar            # 调试：主窗口只显示列出的卡片（power/memory/temp/stress/network/settings），逐块排查 CPU 占用
 POWERBAR_DEBUG=1 build/PowerBar.app/Contents/MacOS/PowerBar 2>/tmp/pb.log       # 调试：往 stderr 打印窗口可见性的变化，以及每秒采集的间隔和一段固定计算的耗时
 swift tools/ls-apps-check.swift                                # 问系统：PowerBar 在不在"已安装应用"列表里、路径对不对
@@ -221,5 +255,8 @@ LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchService
 - **为什么关掉面板以后，过一会状态栏就没了（v0.5.2 修掉）**：PowerBar 是带程序坞图标的普通 App。旧版本里，点过面板或右键菜单以后它还留在前台，你接着按 ⌘Q 想退出别的程序，退掉的却是 PowerBar；而且程序菜单里"退出"的可用状态校验一直没生效。现在面板、右键菜单、主窗口一关，就把前台还给之前的程序，只有主窗口是当前窗口时 ⌘Q、⌘H 才起作用。要退出 PowerBar，用右键菜单的「退出 PowerBar」，或者先把主窗口调到最前面再按 ⌘Q。
 - **动画的取舍**：读数每秒直接换成新数字，不做过渡。给每秒都在变的数字加滚动动画（SwiftUI 的 `contentTransition(.numericText())`）试过：看着一卡一卡的，面板开着时 CPU 占用还从 4% 涨到 22%。呼吸灯用 Core Animation 的循环动画来做，不触发界面重绘；用 `TimelineView` 驱动的动画每帧都要把整个面板重画一遍，别用。
 - **为什么自己更新时不用输密码，也不用装 Sparkle**：替换的只是当前用户装的那份 App 包（`/Applications` 对管理员用户可写；挪不动就退回"到发布页面手动下载"），守护进程不动。发布包的来路靠两样东西保证：请求只发给 GitHub（每一跳都核对主机名），下载下来的包要和 GitHub 记录的 SHA-256 一致。在 macOS 27.3 上实测，用 `URLSession` 下载的文件不带下载隔离标记，所以更新完重新启动不会再被 Gatekeeper 拦一次；如果哪天系统给它加上了标记，就照常走"仍要打开"，PowerBar 不会自己去掉它。
+- **菜单栏项放不下时系统是怎么处理的**（macOS 27.3 上实测）：不裁剪、不报错，把这一项的窗口整个挪到屏幕下方外面（纵坐标变成 −30，高度不变），这时 `statusItem.isVisible` 和 `window.isVisible` 都还是 1，只有看窗口的位置才知道。所以在"系统把菜单栏项挪动了"（`NSWindow.didMoveNotification`）、换了屏幕参数、切换前台程序时各检查一次，平时每秒顺手看一次。被用户设成隐藏是另一种样子：窗口在原点、高度是 0，不算放不下。那个设置在 macOS 27 上存的是 `NSStatusItem VisibleCC <autosaveName>`。
+- **别在 UserDefaults 变化的通知回调里写 UserDefaults**：写会同步再发一次通知，回调里要是直接重画、重画又去写，就成了无限递归，一秒钟内栈溢出崩溃（v0.5.5 开发时真的崩了才发现）。回调里只安排下一轮 run loop 再重画，写之前先比较、只在变了的时候写。
+- **启动时可能被系统的"恢复窗口"对话框卡住**：上一次是崩溃或被强杀的话，处理启动事件时 AppKit 会先弹"要不要恢复窗口"，`applicationDidFinishLaunching` 排在它后面，菜单栏项就出不来。挂在菜单栏的后台程序不能等用户点，所以 `applicationWillFinishLaunching` 里挂一个 `.modalPanel` 模式的定时器盯着，一出现模态窗口就替用户按"不重新打开"（主窗口和悬浮窗也设了 `isRestorable = false`，位置本来是自己记的）。
 - CPU 占用（Mac Studio M5 Max，屏幕亮着、窗口没被遮挡，指单个核心）：只剩菜单栏约 0.1%，开着主窗口约 0.5%，快捷面板开着约 4%。菜单栏每秒更新一次、重画一次合计约 0.25 ms。锁屏或 App 长时间在后台时，系统会让它跑得慢一倍（实测启动约 35 秒后同一段计算的耗时从 0.12 ms 变成 0.23 ms），活动监视器里的数字因此变大——活没有变多，只是跑得慢了。
 - 内存"已用"= App 内存 + 联动 + 已压缩（活动监视器口径），文件缓存和空闲另列；`top` 的 used 会把缓存算进去，所以数字更大。

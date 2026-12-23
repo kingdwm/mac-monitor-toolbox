@@ -55,6 +55,10 @@ enum CLI {
         print(report.text)
         print()
         print("把上面这些内容整段拷下来发给开发者，就能看出是哪一步没通。")
+        if let note = report.menuBarNote {
+            print()
+            print("菜单栏：\(note)")
+        }
         exit(report.summary.hasPrefix("守护进程在正常出数据") ? 0 : 1)
     }
 

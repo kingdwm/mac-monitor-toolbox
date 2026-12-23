@@ -89,6 +89,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// 更新模块打开主窗口、把前台还给别的程序时要找到这里
     weak static var shared: StatusBarController?
 
+    /// 菜单栏项此刻的精简情况，面板和主窗口的"显示设置"里显示一句提示
+    final class LayoutState: ObservableObject {
+        static let shared = LayoutState()
+        /// 放不下、自动精简了时的说明；完整显示时为 nil
+        @Published var note: String?
+    }
+
     private let model: MonitorModel
     private let settings = SettingsStore()
     private let statusItem: NSStatusItem
@@ -106,6 +113,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var contextMenu: NSMenu?
     /// 图标颜色跟着变的"负载"：芯片功率的指数移动平均，单位 W
     private var smoothedLoad: Double?
+
+    // MARK: 放不下时自动精简
+    //
+    // 菜单栏放不下的状态栏项，系统不裁剪也不报错，而是把它的窗口整个挪到屏幕下方外面，看上去就是"没有了"。
+    // 带刘海的 MacBook 上，菜单栏右侧能放第三方图标的地方只有三四百点，而完整的一串读数有五六百点。
+    // 所以这里按档精简：0 完整；1 去掉功率小曲线；2 去掉各格的标签、只留读数；3 起从最后一项开始逐个收起；
+    // 全部收起了就只剩图标。发现被挪出去了就再收一档，直到放得下。
+    private(set) var level = 0
+    /// 各个前台程序下，确认放得下的最宽一档（菜单短的程序放得下更宽的）；切回那个程序时放开回去
+    private var fittingLevel: [String: Int] = [:]
+    private var adaptTimer: Timer?
+    /// 菜单栏显示哪些项的记号：变了才从头试完整的样子
+    private var statusSignature = StatusBarController.signature()
+    /// 调试：POWERBAR_STATUS_EXTRA_LENGTH 给每一档都加上这么多宽度，用来在屏幕宽的机器上试"放不下"
+    private static let extraLength = ProcessInfo.processInfo.environment["POWERBAR_STATUS_EXTRA_LENGTH"].flatMap { Double($0) } ?? 0
 
     init(model: MonitorModel) {
         self.model = model
@@ -132,12 +154,35 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             .sink { [weak self] _ in self?.scheduleRender() }
             .store(in: &cancellables)
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.render()
-            self?.syncHUD()
+            guard let self else { return }
+            // 菜单栏显示哪些项变了：从头试一遍完整的样子，放不下会在接下来的一两秒里自动再收
+            if statusSignature != Self.signature() { setLevel(0) }
+            // 这里不直接重画：重画时可能要往设置里记东西，那会再发一次这个通知；挪到下一轮 run loop 再画就不会套在一起
+            scheduleRender()
+            syncHUD()
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: nil, queue: .main) { [weak self] note in
-            guard let window = note.object as? NSPanel, window === self?.hud else { return }
-            UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Settings.hudFrameKey)
+            guard let self, let moved = note.object as? NSWindow else { return }
+            if moved === hud {
+                UserDefaults.standard.set(NSStringFromRect(moved.frame), forKey: Settings.hudFrameKey)
+            } else if moved === canvas.window {
+                // 系统挪动了菜单栏项（放不下了，或者又放得下了），马上看一眼
+                scheduleAdapt()
+            }
+        })
+        // 换了分辨率、插拔显示器、菜单栏挪到别的屏幕：能放多宽变了，从头试
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.setLevel(0)
+            self?.scheduleAdapt()
+        })
+        // 切到别的程序时菜单的长短变了：那个程序下记着放得下的更宽一档就放开回去，放不下会在下一秒自动收
+        observers.append(NotificationCenter.default.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+            if let remembered = fittingLevel[app.bundleIdentifier ?? ""], remembered < level {
+                setLevel(remembered)
+            }
+            scheduleAdapt()
         })
 
         render()
@@ -192,14 +237,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
     }
 
-    /// 菜单栏这一刻要显示的内容
-    private func content() -> StatusBarContent {
-        let parts: [StatusPart] = Metric.allCases.compactMap { metric in
-            guard Settings.statusEnabled(metric), metric.isAvailable(in: model) else { return nil }
-            return statusPart(for: metric)
-        }
-        // 功率小曲线：开着这个开关、并且菜单栏里显示了功率读数时才画
-        let showsSparkline = Settings.statusSparkline && parts.contains { $0.group == .power }
+    /// 菜单栏这一刻要显示的内容。level 是精简的档次，见类开头"放不下时自动精简"的说明
+    private func content(level: Int) -> StatusBarContent {
+        let shown = enabledMetrics
+        // 3 档起从最后一项开始收起（网络的优先级最低，往前依次是内存、整机、硬盘温度…，功率留到最后）
+        let parts = shown.dropLast(max(0, level - 2)).map { statusPart(for: $0) }
+        // 功率小曲线：只在完整的那一档、开着这个开关、并且菜单栏里显示了功率读数时才画
+        let showsSparkline = level == 0 && Settings.statusSparkline && parts.contains { $0.group == .power }
         var sparkline: [SparkPoint] = []
         if showsSparkline, model.powerFresh {
             let cpu = model.cpuHistory.suffix(StatusBarCanvas.sparkSeconds)
@@ -215,14 +259,144 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             : nil
         let summary = parts.map { "\($0.label) \($0.value)" }.joined(separator: "，")
         return StatusBarContent(parts: parts, iconColor: Self.loadColor(smoothedLoad, fresh: model.powerFresh), sparkline: sparkline,
-                                showsSparkline: showsSparkline, stress: stress, summary: summary.isEmpty ? "PowerBar" : summary)
+                                showsSparkline: showsSparkline, showsLabels: level < 2, stress: stress,
+                                summary: summary.isEmpty ? "PowerBar" : summary)
+    }
+
+    /// 设置里打开的、这台机器上读得到的指标，按显示顺序
+    private var enabledMetrics: [Metric] {
+        Metric.allCases.filter { Settings.statusEnabled($0) && $0.isAvailable(in: model) }
+    }
+
+    /// 最精简的一档：读数全部收起，只剩图标
+    private var maxLevel: Int { 2 + enabledMetrics.count }
+
+    /// 用户在系统设置（控制中心 → 菜单栏）里把这个菜单栏项设成了隐藏、或者按住 ⌘ 把它拖出了菜单栏时，
+    /// 系统会在 PowerBar 的设置里记下这一条。macOS 27 用的键名是 NSStatusItem VisibleCC …，更早的系统是 NSStatusItem Visible …
+    static let hiddenByUserKeys = ["NSStatusItem VisibleCC com.damowangking.powerbar", "NSStatusItem Visible com.damowangking.powerbar"]
+
+    static var hiddenByUser: Bool {
+        hiddenByUserKeys.contains { (UserDefaults.standard.object(forKey: $0) as? Bool) == false }
+    }
+
+    /// 菜单栏显示哪些项的记号（外加这个菜单栏项有没有被设成隐藏）
+    private static func signature() -> String {
+        Metric.allCases.map { Settings.statusEnabled($0) ? "1" : "0" }.joined() + (Settings.statusSparkline ? "s" : "-")
+            + (hiddenByUser ? "h" : "v")
+    }
+
+    /// 这一档的说明；完整显示时为 nil
+    private func levelNote() -> String? {
+        let total = enabledMetrics.count
+        switch level {
+        case 0: return nil
+        case 1: return "菜单栏放不下，已去掉功率小曲线"
+        case 2: return "菜单栏放不下，已去掉各格的标签，只留读数"
+        case let n where n >= 2 + total: return "菜单栏放不下，只剩一个图标；读数点开面板看"
+        default: return "菜单栏放不下，已去掉标签，只显示前 \(total - (level - 2)) 项读数"
+        }
     }
 
     private func render() {
-        if canvas.update(content()) {
+        if canvas.update(content(level: level)) {
             canvas.setFrameSize(NSSize(width: canvas.width, height: StatusBarCanvas.height))
-            statusItem.length = canvas.width
         }
+        let length = canvas.width + Self.extraLength
+        if statusItem.length != length { statusItem.length = length }
+        // 正在等系统重新排菜单栏的时候不检查，排完定时器会再看
+        if adaptTimer == nil { adapt() }
+    }
+
+    /// 换一档
+    private func setLevel(_ newLevel: Int) {
+        let clamped = min(max(0, newLevel), maxLevel)
+        guard clamped != level else { return }
+        level = clamped
+        render()
+        LayoutState.shared.note = levelNote()
+    }
+
+    /// 被挪到屏幕外了就再收一档；放得下就记下这个前台程序下能放到哪一档。
+    ///
+    /// 放不下的样子是系统把菜单栏项的窗口整个挪到屏幕下方外面（macOS 27 上实测：纵坐标变成 −30，高度还是 30）。
+    /// 被用户设成隐藏时窗口是 {{0, 0}, {52, 0}}（高度 0），靠高度区分开，那种情况不算放不下。
+    /// "自动隐藏菜单栏"是把菜单栏挪到屏幕上方，方向相反，不会当成放不下（这一条没有实测过）。
+    /// 系统给的 statusItem.isVisible 和 window.isVisible 这时都还是 1，不能用
+    private func adapt() {
+        guard let window = canvas.window, let screen = NSScreen.main else { return }
+        if window.frame.height >= 20, window.frame.maxY <= screen.frame.minY {
+            if level < maxLevel {
+                // 先把定时器挂上再换档：换档会重画，重画时这里会被再调一次，排完之前不能连着换
+                scheduleAdapt()
+                setLevel(level + 1)
+            }
+            return
+        }
+        // PowerBar 自己在前台时菜单最短，这时放得下不代表在别的程序下也放得下
+        guard !NSApp.isActive else { return }
+        let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        fittingLevel[app] = max(fittingLevel[app] ?? 0, level)
+        // 记下现在放到哪一档、多宽，给 --doctor 看（离屏渲染时不写）。刚启动那一两秒读数还是 --，会比较窄，所以宽度差得多时也重写一次。
+        // 注意：写设置会同步触发 UserDefaults.didChangeNotification，那里要是直接重画就会套进来再写一次，没完没了地递归。
+        // 所以那个通知里只安排下一轮重画；这里也只在值真的变了时才写
+        guard !RenderMode.isActive, !isPersistingLevel else { return }
+        let defaults = UserDefaults.standard
+        let storedLevel = defaults.object(forKey: "pb.status.level") as? Int
+        let storedWidth = defaults.object(forKey: "pb.status.width") as? Int ?? 0
+        let width = Int(canvas.width)
+        guard storedLevel != level || abs(storedWidth - width) > 40 else { return }
+        isPersistingLevel = true
+        defer { isPersistingLevel = false }
+        if storedLevel != level { defaults.set(level, forKey: "pb.status.level") }
+        if abs(storedWidth - width) > 40 { defaults.set(width, forKey: "pb.status.width") }
+    }
+
+    /// 正在往设置里记档位（防止被通知回调套进来重复写）
+    private var isPersistingLevel = false
+
+    /// 等一小会儿再检查：改了宽度以后系统要过一轮才把菜单栏重新排好
+    private func scheduleAdapt() {
+        guard adaptTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            adaptTimer = nil
+            render()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        adaptTimer = timer
+    }
+
+    /// 调试：菜单栏项此刻的状态——放得下和放不下时各是什么样（POWERBAR_SELFTEST=status 每秒调一次）
+    func printStatusBarState(tick: Int) {
+        let window = canvas.window
+        let screen = NSScreen.main
+        let parked = window != nil && screen != nil && window!.frame.height >= 20 && window!.frame.maxY <= screen!.frame.minY
+        var lines = ["[\(tick)] 第 \(level) 档（最多到 \(maxLevel)），内容宽 \(Int(canvas.width))，statusItem.length \(statusItem.length)，"
+                     + (StatusBarController.hiddenByUser ? "被设成了隐藏" : parked ? "放不下：被挪到屏幕外了" : "在屏幕上")]
+        lines.append("  canvas frame=\(NSStringFromRect(canvas.frame)) hidden=\(canvas.isHiddenOrHasHiddenAncestor)")
+        if let window {
+            lines.append("  window frame=\(NSStringFromRect(window.frame)) visible=\(window.isVisible) occlusion=\(window.occlusionState.rawValue)")
+        } else {
+            lines.append("  canvas.window = nil")
+        }
+        if let screen = window?.screen ?? NSScreen.main {
+            let insets = screen.safeAreaInsets
+            lines.append("  screen frame=\(NSStringFromRect(screen.frame)) safeArea 左\(insets.left) 右\(insets.right) 上\(insets.top) 下\(insets.bottom)")
+        }
+        // 菜单栏那一层里别的程序的窗口：看系统自己的菜单栏项占了多宽
+        var others: [String] = []
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 24,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? CGFloat, let y = bounds["Y"] as? CGFloat,
+                  let width = bounds["Width"] as? CGFloat, let height = bounds["Height"] as? CGFloat, height < 60, width < 700 else { continue }
+            let owner = info[kCGWindowOwnerName as String] as? String ?? "?"
+            others.append("\(owner) \(Int(width))×\(Int(height))@\(Int(x)),\(Int(y))")
+        }
+        lines.append("  前台=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?") 记得放得下的档次=\(fittingLevel)")
+        lines.append("  菜单栏层里的窗口（\(others.count) 个）：\(others.joined(separator: "；"))")
+        FileHandle.standardError.write((lines.joined(separator: "\n") + "\n").data(using: .utf8)!)
     }
 
     /// 按芯片功耗给图标上色：轻载是绿色，越跑越热越往黄、橙、红走
@@ -497,6 +671,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         panel.titlebarAppearsTransparent = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
         panel.contentView = NSHostingView(rootView: HUDView(model: model, settings: settings))
         return panel
     }
@@ -535,7 +710,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         let base = path.hasSuffix(".png") ? String(path.dropLast(4)) : path
         // POWERBAR_BENCH=1：量一下菜单栏每秒更新一次、重画一次各要多少毫秒
         if ProcessInfo.processInfo.environment["POWERBAR_BENCH"] != nil {
-            let content = self.content()
+            let content = self.content(level: 0)
             var start = CFAbsoluteTimeGetCurrent()
             for _ in 0..<300 { canvas.update(content) }
             let update = (CFAbsoluteTimeGetCurrent() - start) * 1000 / 300
@@ -560,10 +735,27 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         canvas.highlighted = true
         write(Self.snapshot(canvas, appearance: .aqua, background: Self.resolved(.windowBackgroundColor, light)), to: base + "-status-pressed.png")
         canvas.highlighted = false
+        // 调试：POWERBAR_RENDER_STATUS_LEVELS=1,2,5 把精简到这几档的菜单栏各渲染一张
+        if let levels = ProcessInfo.processInfo.environment["POWERBAR_RENDER_STATUS_LEVELS"] {
+            for text in levels.split(separator: ",") {
+                guard let target = Int(text) else { continue }
+                setLevel(target)
+                write(Self.snapshot(canvas, appearance: .aqua, background: Self.resolved(.windowBackgroundColor, light)),
+                      to: base + "-status-level\(target).png")
+                print("第 \(target) 档宽 \(Int(canvas.width))：\(levelNote() ?? "完整")")
+            }
+            setLevel(0)
+        }
         write(Self.snapshot(MenuHeaderView(model: model), appearance: .aqua, background: Self.resolved(.controlBackgroundColor, light)), to: base + "-menu-header.png")
         // 调试：POWERBAR_RENDER_UPDATE 设了就摆出一个"有新版本"的样子（提示条和面板里那一行）
         if ProcessInfo.processInfo.environment["POWERBAR_RENDER_UPDATE"] != nil {
             Updater.shared.debugShowUpdate()
+        }
+        // 调试：POWERBAR_RENDER_FIT_NOTE 设了就摆出"菜单栏放不下、已自动精简"的那句提示
+        if ProcessInfo.processInfo.environment["POWERBAR_RENDER_FIT_NOTE"] != nil {
+            setLevel(2)
+            LayoutState.shared.note = levelNote()
+            print("提示：" + (levelNote() ?? ""))
         }
         // 没有功率数据时提示条会自己查原因；离屏渲染不会触发 onAppear，主队列的块在这里也跑不了，所以直接同步查一遍
         //（调试：POWERBAR_POWER_FILE 指向一个不存在的文件就能看到提示条）

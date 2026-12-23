@@ -32,6 +32,8 @@ struct StatusBarContent {
     var iconColor: NSColor = .tertiaryLabelColor
     var sparkline: [SparkPoint] = []
     var showsSparkline = false
+    /// 菜单栏放不下时省掉各格的标签，只留读数（单位和颜色已经看得出是哪一项）
+    var showsLabels = true
     var stress: StressBadge? = nil
     /// 读数的文字版，给读屏软件用
     var summary = "PowerBar"
@@ -90,6 +92,7 @@ final class StatusBarCanvas: NSView {
     private var rows: [Row] = []
     private var sparkline: [SparkPoint] = []
     private var showsSparkline = false
+    private var showsLabels = true
     private var iconColor = NSColor.tertiaryLabelColor
     private var stress: StressBadge?
     private var iconRect = CGRect.zero
@@ -151,6 +154,7 @@ final class StatusBarCanvas: NSView {
         iconColor = content.iconColor
         sparkline = content.sparkline
         self.showsSparkline = showsSparkline
+        showsLabels = content.showsLabels
         self.stress = stress
         // 读数没变就别去动无障碍标签，免得每秒给读屏软件发一串通知
         if summary != content.summary {
@@ -170,15 +174,17 @@ final class StatusBarCanvas: NSView {
                 separatorX = x + Layout.separator / 2
                 x += Layout.separator
             }
-            // 标签基本不变，量过的宽度按文字记住，不用每秒重排
-            let labelWidth = labelWidths[part.label] ?? {
-                let width = attributed(part.label, font: labelFont, color: .secondaryLabelColor).size().width
-                labelWidths[part.label] = width
-                return width
-            }()
-            let value = attributed(part.value, font: valueFont, color: part.color)
             let labelX = x
-            x += labelWidth + Layout.labelGap
+            if showsLabels {
+                // 标签基本不变，量过的宽度按文字记住，不用每秒重排
+                let labelWidth = labelWidths[part.label] ?? {
+                    let width = attributed(part.label, font: labelFont, color: .secondaryLabelColor).size().width
+                    labelWidths[part.label] = width
+                    return width
+                }()
+                x += labelWidth + Layout.labelGap
+            }
+            let value = attributed(part.value, font: valueFont, color: part.color)
             let valueX = x
             x += value.size().width + Layout.partGap
             rows.append(Row(label: part.label, value: value, labelX: labelX, valueX: valueX, separatorX: separatorX))
@@ -256,8 +262,10 @@ final class StatusBarCanvas: NSView {
                 NSColor.separatorColor.setFill()
                 NSRect(x: x, y: (Self.height - 12) / 2, width: 1, height: 12).fill()
             }
-            TextLine.draw(attributed(row.label, font: labelFont, color: whiteText ? .white : .secondaryLabelColor),
-                          at: row.labelX, baseline: baseline)
+            if showsLabels {
+                TextLine.draw(attributed(row.label, font: labelFont, color: whiteText ? .white : .secondaryLabelColor),
+                              at: row.labelX, baseline: baseline)
+            }
             TextLine.draw(whiteText ? attributed(row.value.string, font: valueFont, color: .white) : row.value,
                           at: row.valueX, baseline: baseline)
         }
