@@ -28,7 +28,10 @@ PURGE_DONE=$OUT_DIR/purge.done
 mkdir -p "$OUT_DIR" && chmod 755 "$OUT_DIR"
 export LC_ALL=C
 
-trap 'exit 0' TERM INT
+# 收到停止信号就把这一组进程（powermetrics、awk、盯"清理缓存"请求的那个子进程）全部结束掉，自己也不剩。
+# 以前只写 trap 'exit 0'：主进程卡在前台的管道上，trap 要等管道结束才执行，powermetrics 不退它就不退，
+# launchd 只能等 5 秒再强杀——这 5 秒里重新安装会撞上"服务还在、加载不了"。
+trap 'trap - TERM INT; kill 0' TERM INT
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2
@@ -102,6 +105,7 @@ while true; do
     set -- "$@" -i "$INTERVAL"
 
     before=$(sample_count)
+    # 管道放在后台、用 wait 等它：这样停止信号一来 wait 就被打断，上面的 trap 能立刻执行
     "$@" |
         /usr/bin/awk -v tmp="$TMP_FILE" -v out="$OUT_FILE" -v count="$COUNT_FILE" -v start="$before" \
             -v raw_tmp="$RAW_TMP" -v raw="$RAW_FILE" '
@@ -168,7 +172,8 @@ while true; do
             /^Combined Power/            { comb = $(NF - 1) + 0 }
             /Current pressure level:/    { thermal = $NF; gsub(/[^A-Za-z]/, "", thermal) }
             BEGIN { reset(); samples = start + 0 }
-        '
+        ' &
+    wait $!
 
     after=$(sample_count)
     restarts=$((restarts + 1))

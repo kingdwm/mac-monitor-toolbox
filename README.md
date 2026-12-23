@@ -111,9 +111,12 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
   - `power.json`：最新的一次采样；
   - `daemon.status`：守护进程自己的运行情况（用的哪一档采样器、重启过几次、写出了多少个采样）；
   - `powerd.err`：错误日志，powermetrics 的报错也在这里（没有被丢掉）；
-  - `powermetrics-sample.txt`：最近一个采样的原始输出。
+  - `powermetrics-sample.txt`：最近一个采样的原始输出；
+  - `install.log`：最近几次安装的经过（卸旧服务、加载、有没有出数据）。
 
 `powermetrics` 的参数在不同版本的 macOS 上不完全一样。守护进程先按最省事的采样器组合（`cpu_power,gpu_power,thermal`）来，这一组在当前系统上跑不起来（启动后很快退出、一个采样都没出）就自动换下一档：只留 `cpu_power`，再不行就不指定采样器（全部输出）。能用的那一档会记在 `sampler.level` 里，以后一直用它。
+
+守护进程收到停止信号会立刻退出（0.5.3 起）。安装脚本会先卸掉旧服务，**等到它真的从 launchd 里消失**再去加载新的，加载失败会重试、加载后再核对一次服务还在，不行还会退到老接口试一次。0.5.2 及之前的脚本没有等够：旧守护进程收到停止信号后要在 launchd 里挂 5 秒左右才消失，脚本 5 秒不到就去加载，撞上"服务还在"报错中止，随后旧服务也退了，结果一个都不剩。
 
 ## 装了守护进程还是没有数据？
 
@@ -130,11 +133,12 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 3. launchd 里有没有这个服务、进程在不在；
 4. `powermetrics` 进程在不在跑；
 5. 数据文件有没有、是不是新的；
-6. 守护进程的运行情况、错误日志的最后几行、`powermetrics` 的原始输出。
+6. 守护进程的运行情况、错误日志的最后几行、`powermetrics` 的原始输出、最近一次安装的日志。
 
 常见的几种结论：
 
-- **守护进程还没装上**：点「安装守护进程」。装过了还这样，多半是输密码那一步之后安装脚本失败了，报告里有失败的原因。
+- **守护进程还没装上**：点「安装守护进程」。装过了还这样，多半是输密码那一步之后安装脚本失败了，提示条和报告里有失败的原因。
+- **文件装上了，launchd 里没有这个服务**：上一次安装在卸掉旧服务以后没能把新的加载上（0.5.2 及之前的安装脚本会这样）。点「重新安装守护进程」再试一次就行——这时已经没有旧服务可卸，不会再撞上。
 - **加载了但进程不在运行**：守护进程启动后立刻退出了，看错误日志。
 - **守护进程在跑，powermetrics 没在跑**：`powermetrics` 在这台机器上跑不起来，错误日志里有它自己报的错。换一台 Mac 出现这种情况时，把报告发出来，我按它的系统版本适配。
 - **都在跑，但没有写出数据**：`powermetrics` 的输出和这台机器的系统版本对不上。报告最后有它的原始输出，照样发出来。
@@ -157,7 +161,7 @@ build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 8   # 后台采集 8
 POWERBAR_RENDER_SCALE=2 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 8   # 同上，出两倍图（README 里的界面图就是这么来的）
 POWERBAR_RENDER_STRESS=running build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 12   # 同上，但渲染时烤机正在进行；换成 =report 则渲染烤完后的结果
 POWERBAR_BENCH=1 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 5   # 顺带量一下菜单栏更新一次、重画一次各要多少毫秒
-POWERBAR_POWER_FILE=/tmp/none.json build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 4   # 把数据文件指到一个不存在的地方，渲染出"没有数据"的提示条和它的诊断
+POWERBAR_POWER_FILE=/tmp/none.json build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 4   # 把数据文件指到一个不存在的地方，渲染出"没有数据"的提示条和它的诊断（再加 POWERBAR_RENDER_INSTALL_FAIL=1 连"安装失败"的样子一起摆出来）
 POWERBAR_CARDS=power,temp build/PowerBar.app/Contents/MacOS/PowerBar            # 调试：主窗口只显示列出的卡片（power/memory/temp/stress/network/settings），逐块排查 CPU 占用
 POWERBAR_DEBUG=1 build/PowerBar.app/Contents/MacOS/PowerBar 2>/tmp/pb.log       # 调试：往 stderr 打印窗口可见性的变化，以及每秒采集的间隔和一段固定计算的耗时
 swift tools/ls-apps-check.swift                                # 问系统：PowerBar 在不在"已安装应用"列表里、路径对不对

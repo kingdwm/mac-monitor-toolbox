@@ -40,9 +40,18 @@ enum DaemonInstaller {
                 case 1 where output.contains("-128"):
                     completion(.cancelled)
                 default:
-                    completion(.failure(output.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    // 脚本把经过都记在 install.log 里，失败的原因多半在那儿的最后几行，一起带上
+                    let log = installLogTail
+                    let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    completion(.failure(log.isEmpty ? text : text + "\n" + log))
                 }
             }
         }
+    }
+
+    /// 最近一次安装的最后几行日志（守护进程以 root 写在 /usr/local/var/powerbar/install.log，所有用户可读）
+    static var installLogTail: String {
+        guard let text = try? String(contentsOfFile: "/usr/local/var/powerbar/install.log", encoding: .utf8) else { return "" }
+        return text.split(separator: "\n").suffix(5).joined(separator: "\n")
     }
 }

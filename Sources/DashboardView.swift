@@ -693,8 +693,11 @@ private struct SettingsCard: View {
 /// 提示条的状态（用 ObservableObject 而不是 @State：直接用 swiftc 编译时没有 @State 宏的插件）。
 /// 由 DashboardView 持有，模型每秒刷新时这里的状态不会丢
 final class InstallState: ObservableObject {
+    /// 还没装过时的说明
+    static let installHint = "安装需要管理员密码，只执行一次：把采集脚本放进 /usr/local/lib/powerbar，并注册为开机自启的系统服务。"
     @Published var installing = false
-    @Published var message = "安装需要管理员密码，只执行一次：把采集脚本放进 /usr/local/lib/powerbar，并注册为开机自启的系统服务。"
+    /// 安装说明，或者上一次安装的结果（失败的原因在这里）
+    @Published var message = InstallState.installHint
     /// 没有数据时查出来的原因（一句话）和完整报告
     @Published var diagnosis: String?
     @Published var report: DaemonDoctor.Report?
@@ -747,15 +750,27 @@ private struct DaemonBanner: View {
                 .foregroundColor(.orange)
             VStack(alignment: .leading, spacing: 3) {
                 Text("功率守护进程没有在出数据，功率和频率显示为 —").font(.callout)
-                // 查到了原因就显示原因；还没查过时显示安装说明或上一次安装的结果
-                Text(state.diagnosis ?? state.message)
-                    .font(.caption)
-                if state.report != nil {
-                    Text(state.report?.brief ?? "")
+                // 上一次安装的结果（失败时这里就是失败的原因）。查到了原因时，"安装需要密码"那句说明就不再重复，
+                // 但失败信息一定要留着——v0.5.2 里查到的结论把"安装失败：…"顶掉了，结果看不出到底哪一步失败
+                if state.diagnosis == nil || state.message != InstallState.installHint {
+                    Text(state.message)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .lineLimit(10)
+                }
+                if let diagnosis = state.diagnosis {
+                    Text(diagnosis)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if let report = state.report {
+                    // 安装失败时上面的失败信息里已经带了日志的最后几行，这里就不重复
+                    let brief = state.message == InstallState.installHint ? report.briefWithInstallLog : report.brief
+                    Text(brief)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .textSelection(.enabled)
-                        .lineLimit(8)
+                        .lineLimit(9)
                 }
             }
             Spacer()

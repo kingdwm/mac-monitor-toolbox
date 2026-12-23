@@ -532,6 +532,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let report = DaemonDoctor.run()
             installState.diagnosis = report.summary
             installState.report = report
+            // 调试：POWERBAR_RENDER_INSTALL_FAIL 设了就顺带摆出一次"安装失败"的样子
+            if ProcessInfo.processInfo.environment["POWERBAR_RENDER_INSTALL_FAIL"] != nil {
+                installState.message = "安装失败：\n" + DaemonInstaller.installLogTail
+            }
             print("提示条诊断：" + report.summary)
         }
         write(render(DashboardContent(model: model, settings: settings, installState: installState, chartRange: .constant(120))

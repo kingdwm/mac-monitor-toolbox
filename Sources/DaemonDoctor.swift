@@ -13,16 +13,21 @@ enum DaemonDoctor {
         let summary: String
         /// 给人看的完整报告
         let text: String
+        /// 机器和守护进程各项检查的那几行（机器、PowerBar、守护进程、launchd、进程、数据）
+        var checks: [String] = []
+        /// 错误日志的最后几行
+        var errorTail: [String] = []
+        /// 最近一次安装日志的最后几行
+        var installTail: [String] = []
 
-        /// 提示条里显示的几行要点：机器、守护进程的各项检查、错误日志的最后几行（结论另起一行显示，这里不重复）
+        /// 提示条里显示的几行要点：各项检查 + 错误日志的最后几行（结论另起一行显示，这里不重复）
         var brief: String {
-            let lines = text.split(separator: "\n").map(String.init)
-            let keys = ["机器", "守护进程", "launchd", "进程", "数据"]
-            var picked = lines.filter { line in keys.contains { line.hasPrefix($0) } }
-            if let start = lines.firstIndex(where: { $0.hasPrefix("错误日志") }) {
-                picked += lines[(start + 1)...].filter { !$0.contains("（空的）") }.suffix(3)
-            }
-            return picked.joined(separator: "\n")
+            (checks + errorTail.suffix(3)).joined(separator: "\n")
+        }
+
+        /// 同上，外加最近一次安装日志的最后几行
+        var briefWithInstallLog: String {
+            (checks + errorTail.suffix(3) + installTail.suffix(4)).joined(separator: "\n")
         }
     }
 
@@ -32,6 +37,14 @@ enum DaemonDoctor {
         func line(_ text: String) {
             lines.append(text)
         }
+        // 提示条里要显示的要点：各项检查的那几行、错误日志和安装日志的最后几行
+        var checks: [String] = []
+        var errorTail: [String] = []
+        var installTail: [String] = []
+        func check(_ text: String) {
+            line(text)
+            checks.append(text)
+        }
 
         // 机器
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -39,15 +52,15 @@ enum DaemonDoctor {
         let chip = command("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]).output.trimmed
         let architecture = command("/usr/bin/uname", ["-m"]).output.trimmed
         let appleSilicon = architecture == "arm64"
-        line("机器：\(model)，\(chip)，macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)（\(architecture)）")
+        check("机器：\(model)，\(chip)，macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)（\(architecture)）")
 
         // 守护进程的文件
         let scriptInstalled = FileManager.default.fileExists(atPath: scriptPath)
         let plistInstalled = FileManager.default.fileExists(atPath: plistPath)
         let powermetricsExists = FileManager.default.isExecutableFile(atPath: "/usr/bin/powermetrics")
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        line("PowerBar：版本 \(version)，从 \(Bundle.main.bundlePath) 运行")
-        line("守护进程：采集脚本 \(scriptInstalled ? "已安装" : "没有")；启动项 \(plistInstalled ? "已安装" : "没有")；powermetrics \(powermetricsExists ? "在" : "找不到")")
+        check("PowerBar：版本 \(version)，从 \(Bundle.main.bundlePath) 运行")
+        check("守护进程：采集脚本 \(scriptInstalled ? "已安装" : "没有")；启动项 \(plistInstalled ? "已安装" : "没有")；powermetrics \(powermetricsExists ? "在" : "找不到")")
 
         // launchd
         let launchd = command("/bin/launchctl", ["print", "system/\(label)"])
@@ -59,7 +72,7 @@ enum DaemonDoctor {
         } else if plistInstalled {
             launchdLine = "启动项文件在，但 launchd 里没有这个服务：\(launchd.output.trimmed)"
         }
-        line("launchd：\(launchdLine)")
+        check("launchd：\(launchdLine)")
 
         // 进程
         let processes = command("/bin/ps", ["-axo", "pid=,user=,command="]).output
@@ -67,7 +80,7 @@ enum DaemonDoctor {
             .filter { $0.contains("powerbar-powerd") || $0.contains("/usr/bin/powermetrics") }
         let daemonRunning = processes.contains { $0.contains("powerbar-powerd") }
         let powermetricsRunning = processes.contains { $0.contains("powermetrics") }
-        line("进程：守护进程\(daemonRunning ? "在运行" : "不在运行")，powermetrics\(powermetricsRunning ? "在运行" : "不在运行")")
+        check("进程：守护进程\(daemonRunning ? "在运行" : "不在运行")，powermetrics\(powermetricsRunning ? "在运行" : "不在运行")")
         for process in processes {
             line("  \(process.trimmed)")
         }
@@ -82,7 +95,7 @@ enum DaemonDoctor {
                 dataLine = "有，\(modified)，但读不出内容"
             }
         }
-        line("数据：\(dataLine)")
+        check("数据：\(dataLine)")
 
         // 守护进程自己写的运行情况和错误日志
         line("运行情况（daemon.status）：")
@@ -94,10 +107,10 @@ enum DaemonDoctor {
             line("  没有 daemon.status（守护进程从来没跑起来过，或者输出目录不对）")
         }
         line("累计采样数：\(read("/usr/local/var/powerbar/sample.count") ?? "没有（一个采样都没写出过）")")
-        let log = read("/usr/local/var/powerbar/powerd.err", tail: 12)
+        errorTail = (read("/usr/local/var/powerbar/powerd.err", tail: 12) ?? "").split(separator: "\n").map(String.init)
         line("错误日志（powerd.err 的最后几行）：")
-        if let log, !log.isEmpty {
-            for entry in log.split(separator: "\n") {
+        if !errorTail.isEmpty {
+            for entry in errorTail {
                 line("  \(entry)")
             }
         } else {
@@ -111,6 +124,17 @@ enum DaemonDoctor {
             }
         }
 
+        // 最近一次安装的经过：卸旧服务、加载、有没有出数据
+        line("安装日志（install.log 的最后几行）：")
+        installTail = (read("/usr/local/var/powerbar/install.log", tail: 14) ?? "").split(separator: "\n").map(String.init)
+        if !installTail.isEmpty {
+            for entry in installTail {
+                line("  \(entry)")
+            }
+        } else {
+            line("  （没有 install.log：v0.5.3 之前装的，或者从来没装过）")
+        }
+
         // 结论
         let summary: String
         if !appleSilicon {
@@ -122,7 +146,7 @@ enum DaemonDoctor {
         } else if !scriptInstalled || !plistInstalled {
             summary = "守护进程还没装上：点「安装守护进程」，输入管理员密码。装过了还这样，就是安装脚本在那台机器上失败了，看下面的错误信息。"
         } else if launchd.status != 0 {
-            summary = "守护进程的文件装上了，但没有加载进系统（launchd 里找不到）：多半是加载时出了错。点「重新安装守护进程」试一次，还不行就把诊断信息发出来。"
+            summary = "守护进程的文件装上了，但 launchd 里没有这个服务：上一次安装多半是卸掉旧服务以后没能把新的加载上（v0.5.2 及之前的安装脚本等得不够久）。点「重新安装守护进程」再试一次；还不行就看下面的安装日志。"
         } else if !daemonRunning {
             summary = "守护进程加载了，但进程不在运行：它启动后大概立刻退出了。看下面的运行情况和错误日志。"
         } else if !powermetricsRunning {
@@ -133,7 +157,7 @@ enum DaemonDoctor {
             summary = "数据文件在更新，但 App 没有读到新的数据。把这份诊断信息发出来。"
         }
         line("结论：\(summary)")
-        return Report(summary: summary, text: lines.joined(separator: "\n"))
+        return Report(summary: summary, text: lines.joined(separator: "\n"), checks: checks, errorTail: errorTail, installTail: installTail)
     }
 
     /// 跑一个命令，返回退出码和输出

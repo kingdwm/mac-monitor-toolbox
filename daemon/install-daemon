@@ -1,39 +1,110 @@
 #!/bin/sh
 # 以 root 运行：安装并启动功率采集 LaunchDaemon。
+# 全过程的输出同时给调用方（App 的提示条）和 /usr/local/var/powerbar/install.log，PowerBar --doctor 会把日志带出来。
+# 失败时以非 0 退出，最后几行日志就是原因。
 set -eu
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 LABEL=com.damowangking.powerbar.powerd
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 OUT_DIR=/usr/local/var/powerbar
+LOG=$OUT_DIR/install.log
+# 调试：POWERBARD_TEST_PLIST 换一个启动项文件，用来试"加载失败"的路径
+LOAD_PLIST=${POWERBARD_TEST_PLIST:-$PLIST}
 
 mkdir -p /usr/local/lib/powerbar "$OUT_DIR"
 chmod 755 /usr/local/lib/powerbar "$OUT_DIR"
+
+# 变量后面紧跟着中文时要加花括号：系统自带的 bash 在某些语言环境下会把后面的字节也当成变量名的一部分
+say() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG" >&2
+}
+
+started=$(date +%s)
+# 日志只追加，太大了就清空重来（一次安装十几行，64 KB 够记几百次）
+if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 65536 ]; then
+    : > "$LOG"
+fi
+say "===== 开始安装：系统 $(sw_vers -productVersion) $(uname -m)，来源 ${SRC} ====="
+
 install -o root -g wheel -m 755 "$SRC/powerbar-powerd.sh" /usr/local/lib/powerbar/powerbar-powerd.sh
 install -o root -g wheel -m 644 "$SRC/$LABEL.plist" "$PLIST"
+# App 是从网上下载来的，包里的文件带着隔离标记；拷出来的两份去掉它，免得系统多问一句
+xattr -c /usr/local/lib/powerbar/powerbar-powerd.sh "$PLIST" 2>/dev/null || true
+say "已装好采集脚本和启动项：$(ls -l "$PLIST")"
 
-launchctl bootout "system/$LABEL" 2>/dev/null || true
-# bootout 是异步的：服务还没卸干净就 bootstrap 会报 "Input/output error"，等它消失再加载
+# 旧的服务先卸掉。bootout 是异步的：命令返回不代表 launchd 那边收尾了，旧进程可能还要挂几秒才消失。
+# v0.5.2 及之前只等大约 5 秒就去加载，在一台 M5 上就这样撞上了"服务还在、加载报错"，脚本中止后旧服务也退了，
+# 结果一个都不剩。所以现在：等到它真的消失（最多 40 秒），加载反复试，加载完还要确认它还在。
+if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    say "卸载旧服务"
+    launchctl bootout "system/$LABEL" 2>&1 | tee -a "$LOG" >&2 || true
+    attempt=0
+    while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$attempt" -lt 160 ]; do
+        sleep 0.25
+        attempt=$((attempt + 1))
+    done
+    if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+        say "等了 40 秒旧服务还在，照旧往下试"
+    else
+        say "旧服务已消失（等了 $((attempt * 25 / 100)) 秒）"
+    fi
+fi
+
+loaded=0
 attempt=0
-while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$attempt" -lt 20 ]; do
-    sleep 0.25
+while [ "$attempt" -lt 8 ]; do
     attempt=$((attempt + 1))
+    if output=$(launchctl bootstrap system "$LOAD_PLIST" 2>&1); then
+        # 加载命令成功了。等 2 秒再确认一次：旧服务收尾的那一刻，有可能把刚加载的同名服务也带掉
+        sleep 2
+        if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+            if [ "$attempt" -gt 1 ]; then
+                say "第 ${attempt} 次加载成功"
+            else
+                say "已加载"
+            fi
+            loaded=1
+            break
+        fi
+        output="加载命令成功了，但 2 秒后 launchd 里又找不到这个服务"
+    fi
+    say "第 ${attempt} 次加载没成功：${output}"
+    sleep 1
 done
-launchctl bootstrap system "$PLIST"
 
-# 等它写出第一个采样，正常两三秒。等不到也算装好了（服务已经加载），把情况打出来，
-# App 的提示条会自己去查原因（PowerBar --doctor 查的是同一套）
+if [ "$loaded" -eq 0 ]; then
+    # 新接口不行就试老接口
+    if output=$(launchctl load -w "$LOAD_PLIST" 2>&1) && launchctl print "system/$LABEL" >/dev/null 2>&1; then
+        loaded=1
+        say "新接口加载不了，用老接口（launchctl load）加载成功"
+    else
+        say "老接口（launchctl load）也加载不了：${output}"
+    fi
+fi
+
+if [ "$loaded" -eq 0 ]; then
+    say "===== 安装失败：守护进程没能加载进 launchd。完整日志在 ${LOG} ====="
+    exit 1
+fi
+
+# 等它写出新的采样，正常两三秒。只认安装开始之后更新的文件：旧版本留下的 power.json 不算数
+modified=0
 attempt=0
-while [ "$attempt" -lt 16 ] && [ ! -s "$OUT_DIR/power.json" ]; do
+while [ "$attempt" -lt 24 ]; do
+    modified=$(stat -f %m "$OUT_DIR/power.json" 2>/dev/null || echo 0)
+    if [ "$modified" -ge "$started" ]; then
+        break
+    fi
     sleep 0.5
     attempt=$((attempt + 1))
 done
-if [ -s "$OUT_DIR/power.json" ]; then
-    # 变量后面紧跟着中文时要加花括号：系统自带的 bash 在某些语言环境下会把后面的字节也当成变量名的一部分
-    echo "已安装并启动守护进程 ${LABEL}，数据已经出来了"
+if [ "$modified" -ge "$started" ]; then
+    say "===== 安装完成：守护进程 ${LABEL} 已加载，已经写出新的采样 ====="
 else
-    echo "守护进程 $LABEL 已加载，但 8 秒内没有写出数据。运行情况："
-    cat "$OUT_DIR/daemon.status" 2>/dev/null || echo "（没有 daemon.status）"
-    echo "错误日志的最后几行："
-    tail -n 5 "$OUT_DIR/powerd.err" 2>/dev/null || true
+    say "守护进程已加载，但 12 秒内没有写出新的采样。运行情况："
+    cat "$OUT_DIR/daemon.status" 2>/dev/null | tee -a "$LOG" >&2 || say "（没有 daemon.status）"
+    say "错误日志的最后几行："
+    tail -n 5 "$OUT_DIR/powerd.err" 2>/dev/null | tee -a "$LOG" >&2 || true
+    say "===== 安装完成，但没有数据：用 PowerBar --doctor 看详情 ====="
 fi
