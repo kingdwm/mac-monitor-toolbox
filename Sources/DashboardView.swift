@@ -322,7 +322,6 @@ private struct CoreCell: View {
                 Capsule()
                     .fill(clusterColor(core.cluster))
                     .frame(height: height)
-                    .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.3) : nil, value: height)
             }
             .frame(width: 12, height: 34)
             Text("\(core.index)")
@@ -744,7 +743,6 @@ private struct MemoryCard: View {
         return Rectangle()
             .fill(color)
             .frame(width: segWidth)
-            .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: segWidth)
     }
 
     private var legend: some View {

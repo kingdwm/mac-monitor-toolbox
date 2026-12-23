@@ -82,6 +82,7 @@ final class MonitorModel: ObservableObject {
     private var timer: Timer?
     private var currentInterval: TimeInterval = 1.0
     private var isSleeping = false
+    private var sleepingSince: Date?
     private var lastSnapshot: [InterfaceSample] = []
     private var totals: [String: (in: UInt64, out: UInt64)] = [:]
     private var lastMonoNanos: UInt64 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
@@ -206,6 +207,7 @@ final class MonitorModel: ObservableObject {
 
     func start() {
         isSleeping = false
+        sleepingSince = nil
         tick(forceFullSensors: true)
         scheduleTimer(interval: effectiveRefreshInterval)
     }
@@ -238,14 +240,17 @@ final class MonitorModel: ObservableObject {
         }
     }
 
+    /// 系统说要休眠了。定时器不停：真睡着的这段时间它本来就不会触发；
+    /// 万一系统最后没真的睡（收不到唤醒通知），30 秒后它还在走，就当已经唤醒，免得采样一直停着、菜单栏再不出数
     private func handleSleep() {
+        guard !isSleeping else { return }
         isSleeping = true
-        timer?.invalidate()
-        timer = nil
+        sleepingSince = Date()
     }
 
     private func handleWake() {
         isSleeping = false
+        sleepingSince = nil
         // 清空休眠前的网络快照基准，避免唤醒后第一秒算出虚假速率跳变
         lastSnapshot = []
         lastMonoNanos = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
@@ -392,7 +397,12 @@ final class MonitorModel: ObservableObject {
     }
 
     func tick(forceFullSensors: Bool = false) {
-        guard !samplePending, !isSleeping else { return }
+        if isSleeping {
+            // 通知说马上要休眠，可 30 秒后定时器还在走：系统并没有真的睡，照常采样
+            guard let since = sleepingSince, Date().timeIntervalSince(since) > 30 else { return }
+            handleWake()
+        }
+        guard !samplePending else { return }
         samplePending = true
         // 只有在打开面板/主窗口、烤机、离屏渲染或显式请求时才读取全量传感器，后台纯菜单栏常驻时走精简通道
         let fullSensors = forceFullSensors || detailConsumers > 0 || stressRunning || RenderMode.isActive

@@ -206,8 +206,7 @@ final class ThemeStore: ObservableObject {
 
     init() {
         let d = UserDefaults.standard
-        let preset = (d.string(forKey: "pb.diy.wallpaperPreset")).flatMap(WallpaperPreset.init) ?? .system
-        self.wallpaperPreset = preset
+        var preset = (d.string(forKey: "pb.diy.wallpaperPreset")).flatMap(WallpaperPreset.init) ?? .system
         self.wallpaperBlur = d.object(forKey: "pb.diy.wallpaperBlur") == nil ? 6.0 : d.double(forKey: "pb.diy.wallpaperBlur")
         self.wallpaperDim = d.object(forKey: "pb.diy.wallpaperDim") == nil ? 0.28 : d.double(forKey: "pb.diy.wallpaperDim")
         self.cardOpacity = d.object(forKey: "pb.diy.cardOpacity") == nil ? 0.78 : d.double(forKey: "pb.diy.cardOpacity")
@@ -228,14 +227,15 @@ final class ThemeStore: ObservableObject {
         let savedCrit = d.double(forKey: "pb.diy.criticalTemp")
         self.criticalTemp = (75...105).contains(savedCrit) ? max(savedCrit, initialWarm + 5) : 90
         self.hiddenDashboardCards = Set(d.stringArray(forKey: "pb.diy.hiddenCards") ?? [])
-        self.wallpaperFileName = d.string(forKey: "pb.diy.wallpaperFileName")
 
-        // 加载已保存的自定义壁纸
+        // 已保存的自定义壁纸
+        var image: NSImage?
+        var fileName = d.string(forKey: "pb.diy.wallpaperFileName")
         let url = Self.wallpaperStorageURL
-        if FileManager.default.fileExists(atPath: url.path), let image = NSImage(contentsOf: url) {
-            self.wallpaperImage = image
+        if FileManager.default.fileExists(atPath: url.path), let saved = NSImage(contentsOf: url) {
+            image = saved
         } else if preset == .custom {
-            self.wallpaperPreset = .system
+            preset = .system
         }
 
         // 调试/截图支持：POWERBAR_RENDER_THEME=aurora|sunset|cyber|jade|custom:/path/to.jpg
@@ -243,14 +243,20 @@ final class ThemeStore: ObservableObject {
             if override.hasPrefix("custom:") {
                 let path = String(override.dropFirst("custom:".count))
                 if let img = NSImage(contentsOfFile: path) {
-                    self.wallpaperImage = img
-                    self.wallpaperPreset = .custom
-                    self.wallpaperFileName = URL(fileURLWithPath: path).lastPathComponent
+                    image = img
+                    fileName = URL(fileURLWithPath: path).lastPathComponent
+                    preset = .custom
                 }
             } else if let p = WallpaperPreset(rawValue: override) {
-                self.wallpaperPreset = p
+                preset = p
             }
         }
+
+        // 这几个属性各只赋一次值：初始化到这一步属性都已经有了值，再赋第二次会触发 didSet，
+        // 调试用的壁纸就会被写进用户的设置里
+        self.wallpaperPreset = preset
+        self.wallpaperImage = image
+        self.wallpaperFileName = fileName
     }
 
     var accentColor: Color { accentPreset.color }
@@ -507,18 +513,25 @@ private final class ChargingShimmerView: NSView {
     }
 }
 
-/// 卡片悬停微光与毛玻璃外观修饰器
-struct GlassCardSurface: ViewModifier {
+/// 卡片悬停时记不记微光（用 ObservableObject 而不是 @State：直接用 swiftc 编译时没有 @State 宏的插件）
+private final class GlassHoverState: ObservableObject {
+    @Published var isOn = false
+}
+
+/// 卡片底面：毛玻璃外观，外加鼠标悬停时的一圈微光
+struct GlassCardSurface<Content: View>: View {
     @ObservedObject var theme: ThemeStore
     let surface: WallpaperSurface
     let tint: Color
     var cornerRadius: CGFloat = 12
-    @State private var hovered = false
+    @StateObject private var hover = GlassHoverState()
+    @ViewBuilder let content: () -> Content
 
-    func body(content: Content) -> some View {
+    var body: some View {
         let hasWallpaper = theme.hasWallpaper(on: surface)
         let animate = theme.shouldAnimate
-        content
+        let hovered = hover.isOn
+        content()
             .background {
                 if hasWallpaper {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -548,14 +561,16 @@ struct GlassCardSurface: ViewModifier {
                     radius: hovered && animate ? 10 : 5, x: 0, y: hovered && animate ? 4 : 2)
             .animation(animate ? .easeOut(duration: 0.18) : nil, value: hovered)
             .onHover { hovering in
-                if animate { hovered = hovering } else if hovered { hovered = false }
+                // 关了动效就不留悬停微光
+                let lit = hovering && animate
+                if hover.isOn != lit { hover.isOn = lit }
             }
     }
 }
 
 extension View {
     func glassCard(theme: ThemeStore, surface: WallpaperSurface, tint: Color, cornerRadius: CGFloat = 12) -> some View {
-        modifier(GlassCardSurface(theme: theme, surface: surface, tint: tint, cornerRadius: cornerRadius))
+        GlassCardSurface(theme: theme, surface: surface, tint: tint, cornerRadius: cornerRadius) { self }
     }
 }
 
@@ -703,7 +718,7 @@ struct DIYCustomizationPanel: View {
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
                     .font(.caption)
-                    .help("进度条平滑过渡、卡片悬停微光与充电脉冲流光")
+                    .help("卡片悬停微光与充电流光。每秒都在变的读数和进度条不受它影响，始终直接刷新")
             }
 
             HStack(spacing: 18) {

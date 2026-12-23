@@ -117,17 +117,18 @@ while true; do
                 print samples > count
                 close(count)
             }
-            function flush_raw() {
-                if (kept > 0) {
-                    close(raw_tmp)
-                    system("/bin/mv -f " q_raw_tmp " " q_raw)
-                    kept = 0
-                }
+            function save_raw() {
+                # 把刚读完的这个采样的原文落盘，排查"输出格式对不上"时给 --doctor 看
+                if (kept == 0) return
+                for (i = 0; i < kept; i++) print buffer[i] > raw_tmp
+                close(raw_tmp)
+                system("/bin/mv -f " q_raw_tmp " " q_raw)
+                kept = 0
             }
             function flush() {
                 if (!have) {
-                    # 采样未解析出功率时保留原始样本供 --doctor 诊断
-                    flush_raw()
+                    # 这个采样没解析出功率：留原文
+                    save_raw()
                     return
                 }
                 samples++
@@ -140,8 +141,9 @@ while true; do
                 if (run_samples <= 3 || run_samples % 60 == 0) {
                     write_count()
                 }
+                # 首轮或每隔 300 个采样留一份原文；平时只存在内存里，不写盘
                 if (capturing_raw) {
-                    flush_raw()
+                    save_raw()
                 }
             }
             function reset() {
@@ -153,7 +155,6 @@ while true; do
                 cores = ""
                 current_cluster = ""
                 thermal = "unknown"
-                # 仅首轮或每隔 300 秒留一份原始输出供 --doctor 排查，避免每秒写 4KB 并 fork 一次 mv
                 capturing_raw = (run_samples == 0 || run_samples % 300 == 0)
                 kept = 0
             }
@@ -162,10 +163,10 @@ while true; do
                 flush()
                 reset()
             }
+            # 每个采样最多留 200 行原文
             {
-                if (capturing_raw && kept < 200) {
-                    print > raw_tmp
-                    kept++
+                if (kept < 200) {
+                    buffer[kept++] = $0
                 }
             }
             # 核心簇："P0-Cluster HW active frequency: 1680 MHz"；它后面跟着属于这个簇的各个核心

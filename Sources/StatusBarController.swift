@@ -226,6 +226,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         dashboard?.show()
     }
 
+    /// 调试用：`--window-shot` 把主窗口按真实样子画成图片（见 DashboardController.windowShot）
+    func dashboardWindowShot(to path: String) {
+        if dashboard == nil {
+            dashboard = DashboardController(model: model, settings: settings)
+        }
+        Task { @MainActor in dashboard?.windowShot(to: path) }
+    }
+
     func toggleDashboard() {
         if dashboard == nil {
             dashboard = DashboardController(model: model, settings: settings)

@@ -996,7 +996,6 @@ private struct TempTile: View {
                     Capsule()
                         .fill(celsius.map(heatBarColor) ?? Color.secondary.opacity(0.3))
                         .frame(width: max(3, geometry.size.width * CGFloat(ratio)))
-                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: ratio)
                 }
             }
             .frame(height: 3)
@@ -1134,7 +1133,6 @@ struct PowerSection: View {
                                     Capsule()
                                         .fill(clusterColor(cluster.name))
                                         .frame(width: max(2, geometry.size.width * CGFloat(ratio)))
-                                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: ratio)
                                 }
                             }
                             .frame(height: 3)
@@ -1161,7 +1159,6 @@ struct MemorySection: View {
                     Capsule()
                         .fill(LinearGradient(colors: [.blue.opacity(0.65), .blue], startPoint: .top, endPoint: .bottom))
                         .frame(width: max(6, geometry.size.width * CGFloat(fraction)))
-                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: fraction)
                 }
             }
             .frame(height: 10)

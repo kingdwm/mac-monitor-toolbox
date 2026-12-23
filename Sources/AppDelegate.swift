@@ -6,7 +6,7 @@ enum RenderMode {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    /// `--render`：采集 seconds 秒后把界面渲染成图片
+    /// `--render` / `--window-shot`：采集 seconds 秒后把界面画成图片
     struct RenderRequest {
         let path: String
         let seconds: Double
@@ -14,15 +14,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     private let launchInBackground: Bool
     private let renderRequest: RenderRequest?
+    private let windowShot: RenderRequest?
     private var model: MonitorModel?
     private var controller: StatusBarController?
 
-    init(launchInBackground: Bool, renderRequest: RenderRequest? = nil) {
+    init(launchInBackground: Bool, renderRequest: RenderRequest? = nil, windowShot: RenderRequest? = nil) {
         self.launchInBackground = launchInBackground
         self.renderRequest = renderRequest
-        RenderMode.isActive = renderRequest != nil
+        self.windowShot = windowShot
+        RenderMode.isActive = renderRequest != nil || windowShot != nil
         super.init()
     }
+
+    /// 正在把界面画成图片（两种方式都算）：这时不出网、不占程序坞
+    private var isCapturing: Bool { renderRequest != nil || windowShot != nil }
 
     /// 调试：POWERBAR_DEBUG 设了就往 stderr 写一行，看启动走到哪一步了
     private static func trace(_ text: String) {
@@ -75,7 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         launchWatch?.invalidate()
         launchWatch = nil
         NSApp.mainMenu = MainMenu.build(delegate: self)
-        NSApp.setActivationPolicy(Settings.dockIcon && renderRequest == nil ? .regular : .accessory)
+        NSApp.setActivationPolicy(Settings.dockIcon && !isCapturing ? .regular : .accessory)
 
         // 从安装镜像里直接运行时，先提议装进"应用程序"；装好了就转去运行新副本，这个实例退出
         if AppRelocator.installIfRunningFromDiskImage() {
@@ -90,17 +95,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         self.model = model
         self.controller = controller
         model.start()
-        // 离屏渲染时不出网
-        if renderRequest == nil {
+        // 画图的时候不出网
+        if !isCapturing {
             Updater.shared.startAutomaticChecks()
         }
 
         // 调试用：POWERBAR_RENDER_STRESS=running 时渲染"烤机进行中"的界面，=report 时渲染烤完后的结果
-        if renderRequest != nil, let mode = ProcessInfo.processInfo.environment["POWERBAR_RENDER_STRESS"] {
+        if isCapturing, let mode = ProcessInfo.processInfo.environment["POWERBAR_RENDER_STRESS"] {
             model.startStress(seconds: 300)
             if mode == "report" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) { model.stopStress(reason: .timeout) }
             }
+        }
+
+        if let request = windowShot {
+            // `--window-shot`：主窗口按真实样子画（输入框这类系统控件离屏渲染画不出来）
+            controller.hideStatusBarItem()
+            // 调试：POWERBAR_RENDER_UPDATE 设了就摆出"有新版本"的提示条（和 --render 一样）
+            if ProcessInfo.processInfo.environment["POWERBAR_RENDER_UPDATE"] != nil {
+                Updater.shared.debugShowUpdate()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + request.seconds) {
+                controller.dashboardWindowShot(to: request.path)
+            }
+            return
         }
 
         if let request = renderRequest {
