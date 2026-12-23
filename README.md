@@ -5,13 +5,31 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 - 菜单栏：`CPU 1.37W   GPU 0.43W   CPU 2.03GHz   GPU 338MHz   CPU 31°   GPU 31°   硬盘 29°   整机 7.0W   内存 22.0G   ↓15.4K ↑80.9K`
 - 主窗口：功率与频率 / 温度 / 烤机 / 网络四块卡片，带 2 / 10 / 30 分钟时间曲线，以及全部设置。
 
+## 界面预览
+
+菜单栏：
+
+![菜单栏](Screenshots/menu-bar.png)
+
+主窗口（上半部分、下半部分）：
+
+![主窗口上半部分](Screenshots/main-window-top.png)
+
+![主窗口下半部分](Screenshots/main-window-bottom.png)
+
+点菜单栏图标弹出的快捷面板：
+
+<img src="Screenshots/popover.png" width="360" alt="菜单栏快捷面板">
+
 ## 安装
 
-三种方式任选：
+要求 Apple 芯片的 Mac，macOS 13 或更新。
 
-1. **拖拽安装**：打开 `build/PowerBar.dmg`，把 PowerBar 拖进"应用程序"。如果不小心直接在镜像里双击运行了，App 会弹窗提议"安装到应用程序"，点一下即可，它会把自己复制过去并从新位置重新启动。
+1. **下载安装包**（推荐）：到 [Releases](https://github.com/kingdwm/mac-monitor-toolbox/releases) 下载 `PowerBar.dmg`，打开后把 PowerBar 拖进"应用程序"。如果不小心直接在镜像里双击运行了，App 会弹窗提议"安装到应用程序"，点一下即可，它会把自己复制过去并从新位置重新启动。
 2. **命令行**：`./install.sh`（编译、装到 `/Applications`、安装守护进程、启动）。
 3. 已经装过的话，`sh build.sh` 重新编译后把 `build/PowerBar.app` 拷到 `/Applications` 即可。
+
+**第一次打开**：安装包没有经过苹果签名和公证，macOS 会拦下来，提示无法验证 PowerBar、不许打开。先点「完成」，再打开"系统设置 → 隐私与安全性"，往下翻到"安全性"，会看到"已阻止打开 PowerBar"，点旁边的「仍要打开」并确认，之后就能正常打开了。也可以在终端里执行一次 `xattr -dr com.apple.quarantine /Applications/PowerBar.app`。
 
 第一次打开时如果窗口顶部出现橙色提示"功率守护进程未运行"，点「安装守护进程」，输入一次管理员密码即可。它会以 root 把 App 包里自带的采集脚本装到 `/usr/local/lib/powerbar`，并注册为开机自启的系统服务 `com.damowangking.powerbar.powerd`。
 
