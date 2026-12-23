@@ -8,6 +8,10 @@ enum MainMenu {
         let appItem = main.addItem(withTitle: "PowerBar", action: nil, keyEquivalent: "")
         let appMenu = NSMenu(title: "PowerBar")
         appMenu.addItem(withTitle: "关于 PowerBar", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "").image = icon("info.circle")
+        // 查更新的动作在 AppDelegate 里：菜单项的 target 要指过去。查完用对话框或者主窗口告诉结果
+        let updateItem = appMenu.addItem(withTitle: "检查更新…", action: #selector(AppDelegate.checkForUpdates), keyEquivalent: "")
+        updateItem.target = delegate
+        updateItem.image = icon("arrow.triangle.2.circlepath")
         appMenu.addItem(.separator())
         // 隐藏和退出都交给 AppDelegate 校验：没有主窗口时 ⌘H、⌘Q 多半是想操作别的程序
         let hideItem = appMenu.addItem(withTitle: "隐藏 PowerBar", action: #selector(AppDelegate.hide), keyEquivalent: "h")

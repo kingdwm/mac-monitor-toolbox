@@ -54,6 +54,12 @@ enum Settings {
         set { defaults.set(newValue, forKey: "pb.release.compact") }
     }
 
+    /// 启动后和之后每隔几小时问一次 GitHub 上有没有新版本
+    static var checkUpdates: Bool {
+        get { bool("pb.update.check", default: true) }
+        set { defaults.set(newValue, forKey: "pb.update.check") }
+    }
+
     /// 是否作为普通 App 显示在程序坞（关掉就只剩菜单栏图标）
     static var dockIcon: Bool {
         get { bool("pb.dockIcon", default: true) }
@@ -80,6 +86,9 @@ enum Settings {
 
 /// 菜单栏、下拉面板、主窗口、桌面悬浮窗和右键菜单。
 final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
+    /// 更新模块打开主窗口、把前台还给别的程序时要找到这里
+    weak static var shared: StatusBarController?
+
     private let model: MonitorModel
     private let settings = SettingsStore()
     private let statusItem: NSStatusItem
@@ -92,7 +101,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
     /// 打开面板、右键菜单或主窗口之前，前台是哪个 App；关掉之后把前台还给它
-    private var appToRestore: NSRunningApplication?
+    var appToRestore: NSRunningApplication?
     /// 正在显示的右键菜单（显示期间要留着它，才能在它关闭时做收尾）
     private var contextMenu: NSMenu?
     /// 图标颜色跟着变的"负载"：芯片功率的指数移动平均，单位 W
@@ -102,6 +111,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         self.model = model
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
+        Self.shared = self
 
         statusItem.autosaveName = "com.damowangking.powerbar"
         // 挂上自绘视图以后 statusItem.button 就是 nil 了，点击由视图自己转过来
@@ -109,7 +119,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         canvas.onClick = { [weak self] in self?.statusItemClicked() }
         canvas.onRightClick = { [weak self] in self?.showContextMenu() }
 
-        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState) { [weak self] in
+        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState,
+                                                                                  updater: .shared) { [weak self] in
             self?.showDashboard()
         })
         popover.behavior = .transient
@@ -326,6 +337,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             "flame", #selector(toggleStress), state: model.stressRunning ? .on : .off)
         add("打开活动监视器", "waveform.path.ecg", #selector(openActivityMonitor))
         menu.addItem(.separator())
+        // 有新版本时多一项。点了会下载、替换、重启，所以先弹对话框问一句
+        let release = Updater.shared.available
+        if let release {
+            add("有新版本 \(release.tag)…", "sparkles", #selector(installUpdate))
+        }
+        add(release == nil ? "检查更新…" : "检查更新", "arrow.triangle.2.circlepath", #selector(checkForUpdates))
+        add("关于 PowerBar", "info.circle", #selector(showAbout))
+        menu.addItem(.separator())
         // 不给这一项加快捷键：菜单开着时按 ⌘Q 多半是想关掉菜单
         add("退出 PowerBar", "xmark.circle", #selector(quit))
 
@@ -410,6 +429,23 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         // 活动监视器打开后自己会到前台，不用再把前台还给之前的 App
         appToRestore = nil
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+    }
+
+    @objc private func checkForUpdates() {
+        // 查完要弹对话框或者打开主窗口，都是 PowerBar 自己的窗口，前台不用还给别人
+        appToRestore = nil
+        Updater.shared.check(manual: false, announce: true)
+    }
+
+    @objc private func installUpdate() {
+        appToRestore = nil
+        Updater.shared.downloadAndInstallAskingFirst()
+    }
+
+    @objc private func showAbout() {
+        // "关于"面板开着的时候 PowerBar 要留在前台，不然面板会被挤到别的窗口后面
+        appToRestore = nil
+        NSApp.orderFrontStandardAboutPanel(nil)
     }
 
     @objc private func quit() {
@@ -525,6 +561,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         write(Self.snapshot(canvas, appearance: .aqua, background: Self.resolved(.windowBackgroundColor, light)), to: base + "-status-pressed.png")
         canvas.highlighted = false
         write(Self.snapshot(MenuHeaderView(model: model), appearance: .aqua, background: Self.resolved(.controlBackgroundColor, light)), to: base + "-menu-header.png")
+        // 调试：POWERBAR_RENDER_UPDATE 设了就摆出一个"有新版本"的样子（提示条和面板里那一行）
+        if ProcessInfo.processInfo.environment["POWERBAR_RENDER_UPDATE"] != nil {
+            Updater.shared.debugShowUpdate()
+        }
         // 没有功率数据时提示条会自己查原因；离屏渲染不会触发 onAppear，主队列的块在这里也跑不了，所以直接同步查一遍
         //（调试：POWERBAR_POWER_FILE 指向一个不存在的文件就能看到提示条）
         let installState = InstallState()
@@ -538,7 +578,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
             print("提示条诊断：" + report.summary)
         }
-        write(render(DashboardContent(model: model, settings: settings, installState: installState, chartRange: .constant(120))
+        write(render(DashboardContent(model: model, settings: settings, updater: .shared, installState: installState, chartRange: .constant(120))
                         .frame(width: 1000)
                         .background(background),
                     width: 1000, height: nil), to: base + ".png")
@@ -547,7 +587,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             panelState.tab = tab
             panelState.prepareToShow()
             panelState.appeared = true
-            write(render(PopoverView(model: model, settings: settings, state: panelState, onOpenDashboard: {})
+            write(render(PopoverView(model: model, settings: settings, state: panelState, updater: .shared, onOpenDashboard: {})
                             .frame(width: 380)
                             .background(background),
                         width: 380, height: nil), to: base + "-popover" + (tab == .monitor ? "" : "-settings") + ".png")

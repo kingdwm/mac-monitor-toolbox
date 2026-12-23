@@ -5,13 +5,14 @@ import SwiftUI
 struct DashboardView: View {
     @ObservedObject var model: MonitorModel
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var updater: Updater
     @AppStorage("pb.chartRange") private var chartRange = 120
     // 由 DashboardView 持有，保证提示条里的状态不会在每秒刷新时被重置
     private let installState = InstallState()
 
     var body: some View {
         ScrollView {
-            DashboardContent(model: model, settings: settings, installState: installState, chartRange: $chartRange)
+            DashboardContent(model: model, settings: settings, updater: updater, installState: installState, chartRange: $chartRange)
         }
         .frame(minWidth: 760, minHeight: 600)
     }
@@ -21,6 +22,7 @@ struct DashboardView: View {
 struct DashboardContent: View {
     @ObservedObject var model: MonitorModel
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var updater: Updater
     @ObservedObject var installState: InstallState
     @Binding var chartRange: Int
     /// 调试用：环境变量 POWERBAR_CARDS=power,memory,temp,stress,network,settings 只显示列出的卡片，
@@ -34,6 +36,7 @@ struct DashboardContent: View {
             if !model.powerFresh {
                 DaemonBanner(model: model, state: installState)
             }
+            UpdateBanner(updater: updater)
             HStack(alignment: .top, spacing: 16) {
                 if shows("power") { PowerCard(model: model, range: chartRange) }
                 if shows("memory") { MemoryCard(model: model, range: chartRange) }
@@ -41,7 +44,8 @@ struct DashboardContent: View {
             if shows("temp") { TemperatureCard(model: model, range: chartRange) }
             if shows("stress") { StressCard(model: model) }
             if shows("network") { NetworkCard(model: model, range: chartRange) }
-            if shows("settings") { SettingsCard(model: model, settings: settings) }
+            if shows("settings") { SettingsCard(model: model, settings: settings, updater: updater) }
+            AppFooter()
         }
         .padding(20)
     }
@@ -658,6 +662,7 @@ private struct SettingsCard: View {
     // 这里不用 model 的任何读数；不加 @ObservedObject，模型每秒刷新时这张卡片就不重新计算
     let model: MonitorModel
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var updater: Updater
 
     var body: some View {
         Card(title: "设置", symbol: "gearshape", tint: .gray) {
@@ -681,6 +686,21 @@ private struct SettingsCard: View {
             Toggle("释放内存时压缩闲置内存", isOn: Binding(get: { Settings.releaseCompact }, set: { Settings.releaseCompact = $0 }))
                 .toggleStyle(.checkbox)
                 .help("关闭后只清理文件缓存；开启会短暂占用较多 CPU")
+            HStack(spacing: 10) {
+                Toggle("自动检查更新", isOn: Binding(get: { Settings.checkUpdates }, set: { Settings.checkUpdates = $0 }))
+                    .toggleStyle(.checkbox)
+                    .help("启动后和之后每 6 小时问一次 GitHub 上最新的版本号")
+                Button(updater.isChecking ? "正在检查…" : "检查更新") { updater.check(manual: true) }
+                    .buttonStyle(SoftButtonStyle())
+                    .disabled(updater.isChecking || updater.isBusy)
+                Text(updater.statusLine)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .help("检查更新只连 GitHub（api.github.com、github.com 和它的资源服务器），只发一个带版本号的普通请求，不带这台机器的任何信息")
+                Spacer()
+            }
             Text("已用内存 = App 内存 + 联动 + 已压缩（活动监视器口径）。功率和频率来自 powermetrics 守护进程，是芯片的估算值；温度、风扇和整机功率来自机器内部的传感器，不需要守护进程。")
                 .font(.caption2)
                 .foregroundColor(.secondary)

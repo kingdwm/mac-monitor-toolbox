@@ -29,7 +29,14 @@ say "===== 开始安装：系统 $(sw_vers -productVersion) $(uname -m)，来源
 
 install -o root -g wheel -m 755 "$SRC/powerbar-powerd.sh" /usr/local/lib/powerbar/powerbar-powerd.sh
 install -o root -g wheel -m 644 "$SRC/$LABEL.plist" "$PLIST"
-# App 是从网上下载来的，包里的文件带着隔离标记；拷出来的两份去掉它，免得系统多问一句
+# App 是从网上下载来的话，包里的文件带着下载隔离标记，install 会把它一起拷过来；
+# 而 launchd 不肯加载带隔离标记的启动项文件（报 Bootstrap failed: 5，和"旧服务还在"是同一个错码）。
+# 所以拷出来的两份都要去掉它
+for FILE in /usr/local/lib/powerbar/powerbar-powerd.sh "$PLIST"; do
+    if xattr -p com.apple.quarantine "$FILE" >/dev/null 2>&1; then
+        say "去掉下载隔离标记：${FILE}（带着它系统不肯加载）"
+    fi
+done
 xattr -c /usr/local/lib/powerbar/powerbar-powerd.sh "$PLIST" 2>/dev/null || true
 say "已装好采集脚本和启动项：$(ls -l "$PLIST")"
 

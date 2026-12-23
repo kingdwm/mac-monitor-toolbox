@@ -8,6 +8,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/daemon"
 
 swiftc -O -target arm64-apple-macos13.0 Sources/*.swift -o "$APP/Contents/MacOS/PowerBar"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+# "关于"面板里的致谢（开发者、项目主页）
+cp Resources/Credits.html "$APP/Contents/Resources/Credits.html"
 
 # 守护进程的脚本打进 App 包，主窗口里"安装守护进程"按钮要用
 cp daemon/powerbar-powerd.sh daemon/install-daemon daemon/com.damowangking.powerbar.powerd.plist "$APP/Contents/Resources/daemon/"

@@ -2,9 +2,12 @@
 
 macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实读数，来自 `powermetrics`）、整机功率、每个核心的温度、风扇转速、内存使用与一键释放、网络速率，外加一键烤机。
 
+**开发者：king大魔王** · [项目主页](https://github.com/kingdwm/mac-monitor-toolbox) · [更新日志与下载](https://github.com/kingdwm/mac-monitor-toolbox/releases)
+
 - 菜单栏：按负载变色的小图标 + 分组读数（功率 │ 频率 │ 温度 │ 整机 │ 内存 │ 网络）+ 最近一分钟的功率小曲线，例如 `⚡  CPU 2.60W  GPU 0.79W │ CPU 2.33GHz  GPU 338MHz │ CPU 24°  GPU 23° │ 整机 16.7W │ 内存 24.1G  ◜◝`
 - 快捷面板：分"监控"和"显示设置"两页，读数会滚动、状态灯会呼吸、卡片依次浮出来。
 - 主窗口：功率与频率 / 温度 / 烤机 / 网络四块卡片，带 2 / 10 / 30 分钟时间曲线，以及全部设置。
+- 自动检查更新：有新版本时主窗口、快捷面板、右键菜单里都会提示，点一下自己下载、校验、替换、重启，见[检查更新](#检查更新)。
 
 ## 界面预览
 
@@ -30,6 +33,14 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 
 <img src="Screenshots/menu-header.png" width="288" alt="右键菜单顶部的实时读数">
 
+有新版本时主窗口顶部的提示条：
+
+<img src="Screenshots/update-banner.png" width="1000" alt="主窗口顶部的更新提示条">
+
+程序菜单「PowerBar → 关于 PowerBar」里的开发者信息：
+
+<img src="Screenshots/about.png" width="284" alt="关于面板：版本、开发者 king大魔王、项目主页">
+
 ## 安装
 
 要求 Apple 芯片的 Mac，macOS 13 或更新。
@@ -44,12 +55,26 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 
 卸载：`./uninstall.sh`。
 
+## 检查更新
+
+PowerBar 启动 8 秒后会自动问一次 GitHub 上最新的发布版本，之后每 6 小时再问一次；也可以随时点右键菜单或程序菜单里的「检查更新…」。有新版本时：
+
+- **主窗口**顶部出现一条提示：新版本号、更新说明的摘要，右边是「立即更新」「更新内容」「以后再说」；
+- **快捷面板**里多出一行「有新版本 vX.Y.Z」，点「更新」即可；
+- **右键菜单**里多一项「有新版本 vX.Y.Z…」，点了会先问一句（点了会重新启动 PowerBar）。
+
+点「立即更新」之后：下载发布页上附带的 `PowerBar.dmg` → 核对大小和 SHA-256，和 GitHub 记录的一致才继续 → 挂上镜像，核对里面确实是 PowerBar、版本号也对 → 把新的拷到正在运行的这份旁边 → 旧的挪开、新的顶上（顶不上就把旧的挪回来，一切照旧）→ 重新启动 PowerBar，并清掉旧包。主窗口本来没开着的话，重启以后也不打开。整个过程不弹管理员密码：替换的是你自己装的那份 App；守护进程（root）不会被改动，新版本要是改了采集脚本，主窗口的提示条会让你再点一次「重新安装守护进程」。
+
+检查更新只连 GitHub：每个请求（包括跳转到它的资源服务器）发出之前都核对是 https、主机名在名单里，别的一律不连。请求里只有 PowerBar 的版本号，不带这台机器的任何信息。不想自动检查的话，在设置里关掉"自动检查更新"。
+
+也可以手动更新：到 [Releases](https://github.com/kingdwm/mac-monitor-toolbox/releases) 下载 `PowerBar.dmg`，打开后双击里面的 PowerBar，点「安装到应用程序」——它会把"应用程序"里的旧版本换掉，先请正在运行的旧版本退出，再打开新的。
+
 ## 界面
 
 - **主窗口**：启动时自动打开；关掉后 App 仍留在菜单栏，点程序坞图标、菜单"显示 → 主窗口"（⌘1）或快捷面板里的「主窗口」都能再打开。窗口里是功率与频率 / 温度 / 烤机 / 网络四块卡片，带 2 / 10 / 30 分钟时间曲线，以及全部设置。功率卡片里有每个核心的频率（18 根小柱，按核心簇着色，悬停显示活跃占比），上面一行是三个核心簇的汇总；温度卡片里有每个核心的温度。右上角有状态胶囊（烤机时红灯一明一暗）。
 - **菜单栏**：左边的小图标颜色跟着芯片功耗走（轻载绿色，越跑越热越往黄、橙、红变）；读数按功率、频率、温度、整机、内存、网络分组，组与组之间有细分隔线；末尾是最近一分钟的功率小曲线（CPU 橙、GPU 绿）。烤机时图标外圈变成进度环，旁边显示已烤了多久。左键弹出快捷面板，右键是菜单。
 - **快捷面板**：分"监控"和"显示设置"两页，切换时选中格会滑过去。右上角的状态灯一明一暗（绿色"实时"、红色"烤机 0:42"、橙色"守护进程未运行"）；曲线下面有渐变、末端有一个发亮的点；按钮悬停时底色变亮、按下时缩一下；面板刚打开时各张卡片依次浮出来。**读数本身每秒直接换成新数字，不做动画**：试过数字滚动，看着一卡一卡的，面板开着时 CPU 占用还从 3% 涨到 20% 以上。系统设了"减弱动态效果"时上面这些过渡也都不做。
-- **右键菜单**：每项都有图标（主窗口、悬浮窗、开机自启、释放内存、烤机…），顶上是一条实时读数：CPU / GPU / 整机功率、最近一分钟的曲线、温度、内存、网络，菜单开着的时候每秒刷新。
+- **右键菜单**：每项都有图标（主窗口、悬浮窗、开机自启、释放内存、烤机、检查更新、关于…），顶上是一条实时读数：CPU / GPU / 整机功率、最近一分钟的曲线、温度、内存、网络，菜单开着的时候每秒刷新。有新版本时多一项「有新版本 vX.Y.Z…」。
 - **桌面悬浮窗**：置顶小窗，可拖动（⌘2 开关）。烤机时顶部多一行计时。
 - **程序坞图标**：不想占程序坞位置，在设置里关掉"在程序坞显示图标"，就只剩菜单栏。
 - **开机自动启动**：登录后在后台启动，不弹主窗口。
@@ -118,6 +143,8 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 
 守护进程收到停止信号会立刻退出（0.5.3 起）。安装脚本会先卸掉旧服务，**等到它真的从 launchd 里消失**再去加载新的，加载失败会重试、加载后再核对一次服务还在，不行还会退到老接口试一次。0.5.2 及之前的脚本没有等够：旧守护进程收到停止信号后要在 launchd 里挂 5 秒左右才消失，脚本 5 秒不到就去加载，撞上"服务还在"报错中止，随后旧服务也退了，结果一个都不剩。
 
+安装脚本还会**去掉拷出来的文件上的下载隔离标记**（0.5.3 起）：PowerBar 是从网上下载的话，包里的文件都带着这个标记，`install` 拷贝时会把它一起带到 `/Library/LaunchDaemons`；而 launchd 不肯加载带隔离标记的启动项文件，报的错（`Bootstrap failed: 5`）和上面"旧服务还在"一模一样。
+
 ## 装了守护进程还是没有数据？
 
 主窗口顶上的橙色提示条会自己查一遍原因，并把结论和要点显示出来；点「拷贝诊断信息」可以把完整报告拷到剪贴板。在终端里跑下面这条，打印的是同一份报告：
@@ -129,8 +156,8 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 报告按顺序查这几样，哪一步没通一眼能看出来：
 
 1. 这台 Mac 是不是 Apple 芯片（PowerBar 只支持 Apple 芯片），机型和 macOS 版本；
-2. 守护进程的采集脚本、启动项文件在不在；
-3. launchd 里有没有这个服务、进程在不在；
+2. 守护进程的采集脚本、启动项文件在不在（采集脚本是不是 App 自带的这一份，还是旧版本）；
+3. launchd 里有没有这个服务、启动项文件上有没有下载隔离标记、进程在不在；
 4. `powermetrics` 进程在不在跑；
 5. 数据文件有没有、是不是新的；
 6. 守护进程的运行情况、错误日志的最后几行、`powermetrics` 的原始输出、最近一次安装的日志。
@@ -138,7 +165,9 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 常见的几种结论：
 
 - **守护进程还没装上**：点「安装守护进程」。装过了还这样，多半是输密码那一步之后安装脚本失败了，提示条和报告里有失败的原因。
-- **文件装上了，launchd 里没有这个服务**：上一次安装在卸掉旧服务以后没能把新的加载上（0.5.2 及之前的安装脚本会这样）。点「重新安装守护进程」再试一次就行——这时已经没有旧服务可卸，不会再撞上。
+- **文件装上了，launchd 里没有这个服务**：报告里"launchd"那一行会写明是哪一种（两种的报错一模一样，只能看文件上有没有标记）。
+  - **启动项文件带着下载隔离标记**：PowerBar 是从网上下载的，包里的文件拷出来时带上了它，系统因此拒绝加载。这是"装了 0.5.2、输了密码却一直没数据"的那台 M5 上的原因。0.5.3 起的安装脚本会先去掉它：点「重新安装守护进程」就行；用的还是旧版本，先把 PowerBar 更新了（0.5.4 起可以在 App 里直接更新）。
+  - **没有隔离标记**：上一次安装在卸掉旧服务以后没能把新的加载上（0.5.2 及之前的安装脚本会这样）。点「重新安装守护进程」再试一次就行——这时已经没有旧服务可卸，不会再撞上。
 - **加载了但进程不在运行**：守护进程启动后立刻退出了，看错误日志。
 - **守护进程在跑，powermetrics 没在跑**：`powermetrics` 在这台机器上跑不起来，错误日志里有它自己报的错。换一台 Mac 出现这种情况时，把报告发出来，我按它的系统版本适配。
 - **都在跑，但没有写出数据**：`powermetrics` 的输出和这台机器的系统版本对不上。报告最后有它的原始输出，照样发出来。
@@ -150,6 +179,7 @@ build/PowerBar.app/Contents/MacOS/PowerBar --stress 30   # 命令行烤机 30 �
 ```sh
 sh build.sh        # 编译到 build/PowerBar.app（图标由 tools/IconGen.swift 生成，首次会慢一点）
 sh build.sh dmg    # 另外打一个 build/PowerBar.dmg
+build/PowerBar.app/Contents/MacOS/PowerBar --version            # 版本、构建号和开发者
 build/PowerBar.app/Contents/MacOS/PowerBar --once 2            # 命令行打印一次内存/功率/温度/风扇/整机功率/网络读数
 build/PowerBar.app/Contents/MacOS/PowerBar --release all       # 执行一次内存释放并打印前后数据（all / purge / compact）
 build/PowerBar.app/Contents/MacOS/PowerBar --stress 30         # 烤机 30 秒，每秒打印功率和各核活跃度
@@ -162,6 +192,11 @@ POWERBAR_RENDER_SCALE=2 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp
 POWERBAR_RENDER_STRESS=running build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 12   # 同上，但渲染时烤机正在进行；换成 =report 则渲染烤完后的结果
 POWERBAR_BENCH=1 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 5   # 顺带量一下菜单栏更新一次、重画一次各要多少毫秒
 POWERBAR_POWER_FILE=/tmp/none.json build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 4   # 把数据文件指到一个不存在的地方，渲染出"没有数据"的提示条和它的诊断（再加 POWERBAR_RENDER_INSTALL_FAIL=1 连"安装失败"的样子一起摆出来）
+POWERBAR_RENDER_UPDATE=1 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 6   # 同上，但摆出"有新版本"的提示条和面板里那一行
+build/PowerBar.app/Contents/MacOS/PowerBar --render-about /tmp/about.png   # 把"关于"面板渲染成图片
+build/PowerBar.app/Contents/MacOS/PowerBar --check-update       # 问 GitHub 上最新的版本并打印结果（POWERBAR_UPDATE_CURRENT=0.5.2 可以假装自己是旧版本）
+POWERBAR_SELFTEST=update POWERBAR_UPDATE_CURRENT=0.5.2 /Applications/PowerBar.app/Contents/MacOS/PowerBar   # 调试：把"查到新版本 → 下载 → 校验 → 替换 → 重启"整个走一遍，会真的把这份 App 换成 GitHub 上的版本
+build/PowerBar.app/Contents/MacOS/PowerBar --install-update v0.5.3   # 命令行版：下载指定版本的发布包，校验后把这份 App 换成它并重新打开
 POWERBAR_CARDS=power,temp build/PowerBar.app/Contents/MacOS/PowerBar            # 调试：主窗口只显示列出的卡片（power/memory/temp/stress/network/settings），逐块排查 CPU 占用
 POWERBAR_DEBUG=1 build/PowerBar.app/Contents/MacOS/PowerBar 2>/tmp/pb.log       # 调试：往 stderr 打印窗口可见性的变化，以及每秒采集的间隔和一段固定计算的耗时
 swift tools/ls-apps-check.swift                                # 问系统：PowerBar 在不在"已安装应用"列表里、路径对不对
@@ -185,5 +220,6 @@ LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchService
 - 读 SMC 用的是 AppleSMC 的用户客户端，和内核交换的结构体必须正好 80 字节；程序启动时会核对，对不上就不用 SMC。兜底的 HID 传感器用的是 IOKit 里的私有接口，按名字在运行时查找，找不到就不显示。系统升级后这些接口万一没了，温度显示为 `—`，其他功能照常。
 - **为什么关掉面板以后，过一会状态栏就没了（v0.5.2 修掉）**：PowerBar 是带程序坞图标的普通 App。旧版本里，点过面板或右键菜单以后它还留在前台，你接着按 ⌘Q 想退出别的程序，退掉的却是 PowerBar；而且程序菜单里"退出"的可用状态校验一直没生效。现在面板、右键菜单、主窗口一关，就把前台还给之前的程序，只有主窗口是当前窗口时 ⌘Q、⌘H 才起作用。要退出 PowerBar，用右键菜单的「退出 PowerBar」，或者先把主窗口调到最前面再按 ⌘Q。
 - **动画的取舍**：读数每秒直接换成新数字，不做过渡。给每秒都在变的数字加滚动动画（SwiftUI 的 `contentTransition(.numericText())`）试过：看着一卡一卡的，面板开着时 CPU 占用还从 4% 涨到 22%。呼吸灯用 Core Animation 的循环动画来做，不触发界面重绘；用 `TimelineView` 驱动的动画每帧都要把整个面板重画一遍，别用。
+- **为什么自己更新时不用输密码，也不用装 Sparkle**：替换的只是当前用户装的那份 App 包（`/Applications` 对管理员用户可写；挪不动就退回"到发布页面手动下载"），守护进程不动。发布包的来路靠两样东西保证：请求只发给 GitHub（每一跳都核对主机名），下载下来的包要和 GitHub 记录的 SHA-256 一致。在 macOS 27.3 上实测，用 `URLSession` 下载的文件不带下载隔离标记，所以更新完重新启动不会再被 Gatekeeper 拦一次；如果哪天系统给它加上了标记，就照常走"仍要打开"，PowerBar 不会自己去掉它。
 - CPU 占用（Mac Studio M5 Max，屏幕亮着、窗口没被遮挡，指单个核心）：只剩菜单栏约 0.1%，开着主窗口约 0.5%，快捷面板开着约 4%。菜单栏每秒更新一次、重画一次合计约 0.25 ms。锁屏或 App 长时间在后台时，系统会让它跑得慢一倍（实测启动约 35 秒后同一段计算的耗时从 0.12 ms 变成 0.23 ms），活动监视器里的数字因此变大——活没有变多，只是跑得慢了。
 - 内存"已用"= App 内存 + 联动 + 已压缩（活动监视器口径），文件缓存和空闲另列；`top` 的 used 会把缓存算进去，所以数字更大。

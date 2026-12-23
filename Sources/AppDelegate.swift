@@ -41,6 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         self.model = model
         self.controller = controller
         model.start()
+        // 离屏渲染时不出网
+        if renderRequest == nil {
+            Updater.shared.startAutomaticChecks()
+        }
 
         // 调试用：POWERBAR_RENDER_STRESS=running 时渲染"烤机进行中"的界面，=report 时渲染烤完后的结果
         if renderRequest != nil, let mode = ProcessInfo.processInfo.environment["POWERBAR_RENDER_STRESS"] {
@@ -66,12 +70,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
 
         // 调试用：POWERBAR_SELFTEST=1 时等 3 秒后把面板、主窗口和悬浮窗各打开一次并打印结果；
-        // =popover 时只把面板打开并一直开着（量面板开着时的 CPU 占用）
+        // =popover 时只把面板打开并一直开着（量面板开着时的 CPU 占用）；
+        // =update 时（配 POWERBAR_UPDATE_CURRENT=0.5.2 假装自己是旧版本）等查到新版本后点一次"立即更新"，
+        // 把下载、校验、替换、重启整个走一遍
         if let mode = ProcessInfo.processInfo.environment["POWERBAR_SELFTEST"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-                if mode == "popover" { controller.debugShowPopover() } else { controller.selfTest() }
+                if mode == "popover" {
+                    controller.debugShowPopover()
+                } else if mode == "1" {
+                    controller.selfTest()
+                }
             }
         }
+        if ProcessInfo.processInfo.environment["POWERBAR_SELFTEST"] == "update" { testUpdate() }
+    }
+
+    /// 调试用：见上面 POWERBAR_SELFTEST=update 的说明
+    private func testUpdate() {
+        let updater = Updater.shared
+        updater.check(manual: false)
+        func waitForRelease(_ attempts: Int) {
+            if let release = updater.available {
+                FileHandle.standardError.write("测更新：查到 \(release.tag)，开始下载并安装\n".data(using: .utf8)!)
+                updater.downloadAndInstall()
+            } else if attempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { waitForRelease(attempts - 1) }
+            } else {
+                FileHandle.standardError.write("测更新：没等到新版本，状态 \(updater.phase)\n".data(using: .utf8)!)
+            }
+        }
+        waitForRelease(20)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -115,6 +143,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func openActivityMonitor() {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
+    }
+
+    // 程序菜单里的"检查更新"：查完用对话框或者主窗口告诉结果
+    @objc func checkForUpdates() {
+        controller?.appToRestore = nil
+        Updater.shared.check(manual: false, announce: true)
+    }
+
+    // "关于"面板：版本、版权和致谢（Credits.html）都从 App 包里读
+    @objc func showAbout() {
+        controller?.appToRestore = nil
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
+    /// 调试用：`--render-about <png>` 打开"关于"面板，等它画好以后渲染成图片
+    static func renderAbout(to path: String) {
+        // 这个函数跑在 app.run() 之前，NSApplication 要在这里先建出来（直接用全局的 NSApp 还是空的）
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.orderFrontStandardAboutPanel(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            // 面板是普通窗口，内容视图外面还有一层带圆角阴影的边框，连它一起画
+            guard let window = app.windows.first(where: { $0.isVisible }),
+                  let view = window.contentView?.superview,
+                  let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+                FileHandle.standardError.write("没找到关于面板\n".data(using: .utf8)!)
+                exit(1)
+            }
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            do {
+                try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                print("已渲染：\(path)（\(Int(view.bounds.width))×\(Int(view.bounds.height))）")
+                exit(0)
+            } catch {
+                FileHandle.standardError.write("写入失败：\(error)\n".data(using: .utf8)!)
+                exit(1)
+            }
+        }
+        app.run()
     }
 
     // 程序菜单里的隐藏和退出（菜单项的 target 是这里，下面的校验才管得到它们）

@@ -59,18 +59,27 @@ enum DaemonDoctor {
         let plistInstalled = FileManager.default.fileExists(atPath: plistPath)
         let powermetricsExists = FileManager.default.isExecutableFile(atPath: "/usr/bin/powermetrics")
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        // 装着的采集脚本和 App 包里带的不是同一份：多半是 App 升级了、守护进程没有重装
+        let bundledScript = Bundle.main.url(forResource: "powerbar-powerd", withExtension: "sh", subdirectory: "daemon")?.path
+        let scriptIsCurrent = sameFile(scriptPath, bundledScript)
         check("PowerBar：版本 \(version)，从 \(Bundle.main.bundlePath) 运行")
-        check("守护进程：采集脚本 \(scriptInstalled ? "已安装" : "没有")；启动项 \(plistInstalled ? "已安装" : "没有")；powermetrics \(powermetricsExists ? "在" : "找不到")")
+        let scriptState = scriptInstalled ? (scriptIsCurrent ? "已安装" : "已安装，但和 App 自带的不是同一份（旧版本，重装守护进程时会一起换新）") : "没有"
+        check("守护进程：采集脚本 \(scriptState)；启动项 \(plistInstalled ? "已安装" : "没有")；powermetrics \(powermetricsExists ? "在" : "找不到")")
 
         // launchd
         let launchd = command("/bin/launchctl", ["print", "system/\(label)"])
+        // 从网上下载的 App 里拷出来的文件带着下载隔离标记，launchd 会拒绝加载它，报的错和"旧服务还没退"一模一样
+        //（都是 Bootstrap failed: 5），所以要看文件上有没有这个标记，才分得出是哪一种
+        let quarantined = plistInstalled && isQuarantined(plistPath)
         var launchdLine = "没加载（launchctl 里找不到这个服务）"
         if launchd.status == 0 {
             let pid = capture("pid = ([0-9]+)", launchd.output)
             let exitCode = capture("last exit code = (.+)", launchd.output)
             launchdLine = "已加载" + (pid.map { "，进程号 \($0)" } ?? "") + (exitCode.map { "，\($0)" } ?? "")
         } else if plistInstalled {
-            launchdLine = "启动项文件在，但 launchd 里没有这个服务：\(launchd.output.trimmed)"
+            launchdLine = "启动项文件在，但 launchd 里没有这个服务"
+                + (quarantined ? "（文件带着下载隔离标记，系统因此拒绝加载）" : "")
+                + "：\(launchd.output.trimmed)"
         }
         check("launchd：\(launchdLine)")
 
@@ -146,7 +155,9 @@ enum DaemonDoctor {
         } else if !scriptInstalled || !plistInstalled {
             summary = "守护进程还没装上：点「安装守护进程」，输入管理员密码。装过了还这样，就是安装脚本在那台机器上失败了，看下面的错误信息。"
         } else if launchd.status != 0 {
-            summary = "守护进程的文件装上了，但 launchd 里没有这个服务：上一次安装多半是卸掉旧服务以后没能把新的加载上（v0.5.2 及之前的安装脚本等得不够久）。点「重新安装守护进程」再试一次；还不行就看下面的安装日志。"
+            summary = quarantined
+                ? "启动项文件带着下载隔离标记：PowerBar 是从网上下载的，包里的文件拷出来时带上了它，系统因此拒绝加载。v0.5.3 起的安装脚本会先去掉它——点「重新安装守护进程」再试一次；用的还是旧版本，先把 PowerBar 更新了再来。"
+                : "守护进程的文件装上了，但 launchd 里没有这个服务：上一次安装多半是卸掉旧服务以后没能把新的加载上（v0.5.2 及之前的安装脚本等得不够久）。点「重新安装守护进程」再试一次；还不行就看下面的安装日志。"
         } else if !daemonRunning {
             summary = "守护进程加载了，但进程不在运行：它启动后大概立刻退出了。看下面的运行情况和错误日志。"
         } else if !powermetricsRunning {
@@ -177,6 +188,19 @@ enum DaemonDoctor {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// 文件上有没有下载隔离标记（从网上下载的 App 里拷出来的文件会带着它）
+    private static func isQuarantined(_ path: String) -> Bool {
+        command("/usr/bin/xattr", ["-p", "com.apple.quarantine", path]).status == 0
+    }
+
+    /// 两个文件的内容是不是完全一样（有一个读不到就算不一样）
+    private static func sameFile(_ first: String?, _ second: String?) -> Bool {
+        guard let first, let second,
+              let a = try? Data(contentsOf: URL(fileURLWithPath: first)),
+              let b = try? Data(contentsOf: URL(fileURLWithPath: second)) else { return false }
+        return a == b
     }
 
     /// 从文本里取出第一个符合正则的捕获组

@@ -39,6 +39,16 @@ enum AppRelocator {
             return false
         }
 
+        // 升级的时候，"应用程序"里那份旧的往往还开着。它不退的话，系统只会把旧的调到前台，新装的这份打不开。
+        // 所以先请它们退出，等到真的退了再打开新副本
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        for app in others { app.terminate() }
+        let deadline = Date().addingTimeInterval(5)
+        while others.contains(where: { !$0.isTerminated }), Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        }
+
         NSWorkspace.shared.openApplication(at: destination, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
         return true
     }

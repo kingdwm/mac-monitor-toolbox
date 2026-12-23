@@ -55,7 +55,7 @@ final class DashboardController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.delegate = self
-        let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings))
+        let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings, updater: .shared))
         // 不让内容的最小/最大/理想尺寸传给窗口层：窗口的最小尺寸上面已经定了，而且内容每秒都在变，
         // 传的话 AppKit 每次都要把整棵内容重新量一遍尺寸，白费 CPU
         hosting.sizingOptions = []

@@ -58,6 +58,64 @@ enum CLI {
         exit(report.summary.hasPrefix("守护进程在正常出数据") ? 0 : 1)
     }
 
+    /// 问 GitHub 上最新的发布版本，打印有没有新版本（`--check-update`）
+    static func checkUpdate() {
+        switch Updater.shared.checkNow() {
+        case .available(let release):
+            print("有新版本 \(release.tag)（当前 \(AppInfo.version)）：\(release.name)")
+            print("发布页面：\(release.page.absoluteString)")
+            print(release.asset.map { "安装包：\($0.url.absoluteString)（\($0.size) 字节）" } ?? "这个版本没有附带安装包")
+        case .upToDate(let tag):
+            print("已是最新版本（当前 \(AppInfo.version)，GitHub 上最新的是 \(tag)）")
+        case .failed(let message):
+            print("检查更新失败：\(message)")
+            exit(1)
+        }
+        exit(0)
+    }
+
+    /// `--install-update [标签]`：走一遍"下载发布包 → 校验 → 替换掉这份 App → 重新打开"。
+    /// 默认取最新版本；给了标签号就取那个版本（标签先核对过写法），调试时用它试"往旧版本换"。
+    /// 替换的是运行这个命令的那份 App 所在的位置
+    static func installUpdate(tag: String?) {
+        let destination = Bundle.main.bundleURL
+        guard !AppRelocator.isRunningFromDiskImage else {
+            print("现在是从安装镜像里运行的，没法原地更新")
+            exit(1)
+        }
+        switch Updater.shared.fetch(tag: tag) {
+        case .failure(let error):
+            print("取不到发布信息：\(error.message)")
+            exit(1)
+        case .success(let release):
+            guard let asset = release.asset else {
+                print("\(release.tag) 没有附带 PowerBar.dmg")
+                exit(1)
+            }
+            print("下载 \(release.tag) 的 \(asset.name)…")
+            let (file, error) = Transfer().startSync(asset.url)
+            guard let file else {
+                print("下载失败：\(error.map { "\($0)" } ?? "未知原因")")
+                exit(1)
+            }
+            defer { try? FileManager.default.removeItem(at: file) }
+            do {
+                let old = try Updater.replace(withPackage: file, asset: asset, destination: destination)
+                print("已把 \(destination.path) 换成 \(release.tag)，旧包挪到了 \(old.path)")
+                if Updater.relaunchAfterExit(removing: old, destination: destination) {
+                    print("这个命令退出后会打开新的那份，并清掉旧包")
+                    exit(0)
+                }
+                try? FileManager.default.removeItem(at: old)
+                print("没能启动负责重新打开的小进程，手动打开一次 PowerBar 即可")
+                exit(1)
+            } catch {
+                print("没装上：\((error as? UpdateError)?.message ?? "\(error)")")
+                exit(1)
+            }
+        }
+    }
+
     /// 列出 SMC 里所有温度键、风扇转速和整机功率的当前值（查一台机器上有哪些传感器时用）
     static func dumpSMC() {
         guard let smc = SMCReader() else {

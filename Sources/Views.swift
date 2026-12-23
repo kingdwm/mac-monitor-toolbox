@@ -485,6 +485,7 @@ struct PopoverView: View {
     @ObservedObject var model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var state: PanelState
+    @ObservedObject var updater: Updater
     let onOpenDashboard: () -> Void
 
     var body: some View {
@@ -492,6 +493,9 @@ struct PopoverView: View {
             header
             SegmentedTabs(options: PanelTab.allCases, title: \.title,
                           selection: Binding(get: { state.tab }, set: { state.select($0) }))
+            // 有新版本、正在更新时多出一行；它出现、消失时面板要重新量高度
+            UpdateNotice(updater: updater)
+                .onChange(of: updater.phase) { _ in state.onLayoutChange?() }
             ZStack(alignment: .top) {
                 switch state.tab {
                 case .monitor:
@@ -579,6 +583,20 @@ struct PopoverView: View {
                         .toggleStyle(.checkbox)
                     Toggle("开机自动启动", isOn: Binding(get: { LaunchAgent.isEnabled }, set: { LaunchAgent.setEnabled($0) }))
                         .toggleStyle(.checkbox)
+                    Toggle("自动检查更新", isOn: Binding(get: { Settings.checkUpdates }, set: { Settings.checkUpdates = $0 }))
+                        .toggleStyle(.checkbox)
+                        .help("启动后和之后每 6 小时问一次 GitHub 上最新的版本号；只发一个普通请求，不带这台机器的任何信息")
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.circle")
+                            .foregroundColor(.secondary)
+                        Text("PowerBar \(AppInfo.version) · 开发者 \(AppInfo.author)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button(updater.isChecking ? "正在检查…" : "检查更新") { updater.check(manual: true) }
+                            .buttonStyle(SoftButtonStyle())
+                            .disabled(updater.isChecking || updater.isBusy)
+                    }
                     Text("菜单栏全部关闭时只保留一个小图标。功率小曲线显示菜单栏里功率读数的变化，烤机时图标外圈是进度环。\n已用内存 = App 内存 + 联动 + 已压缩（活动监视器口径）。\n功率和频率来自 powermetrics 守护进程，是芯片的估算值；温度和整机功率来自机器内部的传感器。")
                         .font(.caption2)
                         .foregroundColor(.secondary)
