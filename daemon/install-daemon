@@ -1,0 +1,22 @@
+#!/bin/sh
+# 以 root 运行：安装并启动功率采集 LaunchDaemon。
+set -eu
+
+SRC="$(cd "$(dirname "$0")" && pwd)"
+LABEL=com.damowangking.powerbar.powerd
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+
+mkdir -p /usr/local/lib/powerbar /usr/local/var/powerbar
+chmod 755 /usr/local/lib/powerbar /usr/local/var/powerbar
+install -o root -g wheel -m 755 "$SRC/powerbar-powerd.sh" /usr/local/lib/powerbar/powerbar-powerd.sh
+install -o root -g wheel -m 644 "$SRC/$LABEL.plist" "$PLIST"
+
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+# bootout 是异步的：服务还没卸干净就 bootstrap 会报 "Input/output error"，等它消失再加载
+attempt=0
+while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$attempt" -lt 20 ]; do
+    sleep 0.25
+    attempt=$((attempt + 1))
+done
+launchctl bootstrap system "$PLIST"
+echo "已安装并启动守护进程 $LABEL"

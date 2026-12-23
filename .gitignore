@@ -1,0 +1,10 @@
+# 编译产物，sh build.sh 随时能重新生成
+build/
+
+# ZCode 的安全钩子和插件在本目录留下的状态，不属于项目
+.mimosa/
+.v2c/
+.video_agent/
+
+# macOS
+.DS_Store

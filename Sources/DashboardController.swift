@@ -1,0 +1,91 @@
+import AppKit
+import SwiftUI
+
+/// 主窗口（桌面 UI）。
+final class DashboardController: NSObject, NSWindowDelegate {
+    private static let frameName = "pb.dashboard"
+    private let model: MonitorModel
+    private let settings: SettingsStore
+    private var window: NSWindow?
+
+    init(model: MonitorModel, settings: SettingsStore) {
+        self.model = model
+        self.settings = settings
+        super.init()
+    }
+
+    var isVisible: Bool { window?.isVisible ?? false }
+
+    /// 内容区大小（调试用）
+    var contentSize: NSSize { window?.contentView?.frame.size ?? .zero }
+
+    func show() {
+        if window == nil { window = makeWindow() }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func toggle() {
+        if let window = window, window.isVisible {
+            window.close()
+        } else {
+            show()
+        }
+    }
+
+    private func makeWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "PowerBar"
+        window.minSize = NSSize(width: 760, height: 600)
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.delegate = self
+        let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings))
+        // 不让内容的最小/最大/理想尺寸传给窗口层：窗口的最小尺寸上面已经定了，而且内容每秒都在变，
+        // 传的话 AppKit 每次都要把整棵内容重新量一遍尺寸，白费 CPU
+        hosting.sizingOptions = []
+        window.contentView = hosting
+        if !window.setFrameUsingName(Self.frameName) {
+            window.center()
+        }
+        window.setFrameAutosaveName(Self.frameName)
+        if ProcessInfo.processInfo.environment["POWERBAR_DEBUG"] != nil { debugVisibility(of: window) }
+        return window
+    }
+
+    /// 调试：窗口的可见/遮挡状态一变就打印一行（排查主窗口的 CPU 占用随时间变化的原因）
+    private func debugVisibility(of window: NSWindow) {
+        let format = DateFormatter()
+        format.dateFormat = "HH:mm:ss.SSS"
+        func log(_ event: String) {
+            let state = window.occlusionState
+            // 写 stderr：stdout 重定向到文件时是整块缓冲，进程被杀掉时缓冲里的日志会丢
+            let text = "\(format.string(from: Date())) 窗口 \(event)：occlusion=\(state.rawValue) visible=\(state.contains(.visible)) " +
+                  "isVisible=\(window.isVisible) isKey=\(window.isKeyWindow) onActiveSpace=\(window.isOnActiveSpace) " +
+                  "app=\(NSApp.occlusionState.rawValue) active=\(NSApp.isActive)\n"
+            FileHandle.standardError.write(text.data(using: .utf8)!)
+        }
+        let center = NotificationCenter.default
+        for (name, event) in [(NSWindow.didChangeOcclusionStateNotification, "occlusion 变化"),
+                              (NSWindow.didBecomeKeyNotification, "成为 key"),
+                              (NSWindow.didResignKeyNotification, "失去 key"),
+                              (NSWindow.didChangeScreenNotification, "换屏幕"),
+                              (NSWindow.didExposeNotification, "露出"),
+                              (NSWindow.didMiniaturizeNotification, "最小化")] {
+            center.addObserver(forName: name, object: window, queue: .main) { _ in log(event) }
+        }
+        center.addObserver(forName: NSApplication.didChangeOcclusionStateNotification, object: nil, queue: .main) { _ in
+            log("App occlusion 变化")
+        }
+        log("创建")
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // 关掉就把窗口释放掉，避免图表在后台继续每秒重绘
+        DispatchQueue.main.async {
+            if self.window?.isVisible != true { self.window = nil }
+        }
+    }
+}
