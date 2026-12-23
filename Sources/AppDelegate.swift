@@ -1,6 +1,11 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// 是不是在用 `--render` 离屏渲染图片；这时界面不做动画，渲染出来的才是最终的样子
+enum RenderMode {
+    static var isActive = false
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// `--render`：采集 seconds 秒后把界面渲染成图片
     struct RenderRequest {
         let path: String
@@ -15,11 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     init(launchInBackground: Bool, renderRequest: RenderRequest? = nil) {
         self.launchInBackground = launchInBackground
         self.renderRequest = renderRequest
+        RenderMode.isActive = renderRequest != nil
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.mainMenu = MainMenu.build()
+        NSApp.mainMenu = MainMenu.build(delegate: self)
         NSApp.setActivationPolicy(Settings.dockIcon && renderRequest == nil ? .regular : .accessory)
 
         // 从安装镜像里直接运行时，先提议装进"应用程序"；装好了就转去运行新副本，这个实例退出
@@ -59,9 +65,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { controller.showDashboard() }
         }
 
-        // 调试用：POWERBAR_SELFTEST=1 时等 3 秒后把面板、主窗口和悬浮窗各打开一次并打印结果
-        if ProcessInfo.processInfo.environment["POWERBAR_SELFTEST"] == "1" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { controller.selfTest() }
+        // 调试用：POWERBAR_SELFTEST=1 时等 3 秒后把面板、主窗口和悬浮窗各打开一次并打印结果；
+        // =popover 时只把面板打开并一直开着（量面板开着时的 CPU 占用）
+        if let mode = ProcessInfo.processInfo.environment["POWERBAR_SELFTEST"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if mode == "popover" { controller.debugShowPopover() } else { controller.selfTest() }
+            }
         }
     }
 
@@ -108,8 +117,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    // 程序菜单里的隐藏和退出（菜单项的 target 是这里，下面的校验才管得到它们）
+    @objc func hide(_ sender: Any?) {
+        NSApp.hide(sender)
+    }
+
+    @objc func quit(_ sender: Any?) {
+        NSApp.terminate(sender)
+    }
+
+    // 要声明遵循 NSMenuItemValidation，这个方法才会暴露给 AppKit；不声明的话它从来不会被调用
+    @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(hide), #selector(quit):
+            // PowerBar 用完面板以后常常还留在前台，用户接着按 ⌘H、⌘Q 多半是想操作别的程序；
+            // 只有主窗口是当前窗口时才响应，要退出用状态栏的右键菜单
+            return controller?.dashboardIsKey ?? false
         case #selector(toggleHUD):
             menuItem.state = Settings.hud ? .on : .off
         case #selector(toggleDashboard):

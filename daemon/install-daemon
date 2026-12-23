@@ -5,9 +5,10 @@ set -eu
 SRC="$(cd "$(dirname "$0")" && pwd)"
 LABEL=com.damowangking.powerbar.powerd
 PLIST=/Library/LaunchDaemons/$LABEL.plist
+OUT_DIR=/usr/local/var/powerbar
 
-mkdir -p /usr/local/lib/powerbar /usr/local/var/powerbar
-chmod 755 /usr/local/lib/powerbar /usr/local/var/powerbar
+mkdir -p /usr/local/lib/powerbar "$OUT_DIR"
+chmod 755 /usr/local/lib/powerbar "$OUT_DIR"
 install -o root -g wheel -m 755 "$SRC/powerbar-powerd.sh" /usr/local/lib/powerbar/powerbar-powerd.sh
 install -o root -g wheel -m 644 "$SRC/$LABEL.plist" "$PLIST"
 
@@ -19,4 +20,20 @@ while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$attempt" -lt 20 ]; 
     attempt=$((attempt + 1))
 done
 launchctl bootstrap system "$PLIST"
-echo "已安装并启动守护进程 $LABEL"
+
+# 等它写出第一个采样，正常两三秒。等不到也算装好了（服务已经加载），把情况打出来，
+# App 的提示条会自己去查原因（PowerBar --doctor 查的是同一套）
+attempt=0
+while [ "$attempt" -lt 16 ] && [ ! -s "$OUT_DIR/power.json" ]; do
+    sleep 0.5
+    attempt=$((attempt + 1))
+done
+if [ -s "$OUT_DIR/power.json" ]; then
+    # 变量后面紧跟着中文时要加花括号：系统自带的 bash 在某些语言环境下会把后面的字节也当成变量名的一部分
+    echo "已安装并启动守护进程 ${LABEL}，数据已经出来了"
+else
+    echo "守护进程 $LABEL 已加载，但 8 秒内没有写出数据。运行情况："
+    cat "$OUT_DIR/daemon.status" 2>/dev/null || echo "（没有 daemon.status）"
+    echo "错误日志的最后几行："
+    tail -n 5 "$OUT_DIR/powerd.err" 2>/dev/null || true
+fi

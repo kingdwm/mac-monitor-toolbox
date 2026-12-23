@@ -15,12 +15,21 @@ final class DashboardController: NSObject, NSWindowDelegate {
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
+    /// 是不是当前窗口；AppDelegate 用它决定 ⌘Q、⌘H 要不要响应
+    var isKey: Bool { window?.isKeyWindow ?? false }
+    /// 打开窗口之前，前台是哪个 App；关掉窗口后把前台还给它
+    var appToRestore: NSRunningApplication?
 
     /// 内容区大小（调试用）
     var contentSize: NSSize { window?.contentView?.frame.size ?? .zero }
 
     func show() {
         if window == nil { window = makeWindow() }
+        if appToRestore == nil,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            appToRestore = front
+        }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
@@ -31,6 +40,10 @@ final class DashboardController: NSObject, NSWindowDelegate {
         } else {
             show()
         }
+    }
+
+    func close() {
+        window?.close()
     }
 
     private func makeWindow() -> NSWindow {
@@ -83,6 +96,11 @@ final class DashboardController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 把前台还给打开窗口之前的那个 App：不然 PowerBar 没有窗口却还留在前台，用户按 ⌘Q 会把它退掉
+        if NSApp.isActive, let app = appToRestore, !app.isTerminated {
+            StatusBarController.yieldActivation(to: app)
+        }
+        appToRestore = nil
         // 关掉就把窗口释放掉，避免图表在后台继续每秒重绘
         DispatchQueue.main.async {
             if self.window?.isVisible != true { self.window = nil }

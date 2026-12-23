@@ -6,6 +6,7 @@ import Foundation
 // `--release [all|purge|compact]`：执行一次内存释放并打印前后数据
 // `--stress [秒]`：烤机若干秒（CPU + GPU 跑满），每秒打印功率
 // `--smc`：列出 SMC 里所有温度键、风扇转速和整机功率的当前值
+// `--doctor`：守护进程诊断——换了一台 Mac 装上以后没有数据时，用它查是哪一步没通
 // `--render <png> [秒]`：后台采集若干秒后把主窗口、面板、悬浮窗渲染成图片后退出（调试用，不显示窗口）
 // `--background`：启动但不打开主窗口（开机自启用）
 // 都不带：启动应用并打开主窗口
@@ -24,6 +25,9 @@ if let index = arguments.firstIndex(of: "--stress") {
 }
 if arguments.contains("--smc") {
     CLI.dumpSMC()
+}
+if arguments.contains("--doctor") {
+    CLI.doctor()
 }
 
 var renderRequest: AppDelegate.RenderRequest?

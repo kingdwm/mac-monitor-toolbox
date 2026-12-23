@@ -315,7 +315,9 @@ final class MonitorModel: ObservableObject {
         sensorReadPending = true
         sensorQueue.async { [weak self] in
             let reading = self?.sensorReader.read() ?? ChipSensorReader.Reading()
-            DispatchQueue.main.async { self?.applySensors(reading) }
+            // 挂到 run loop 的 common 模式上，而不是主队列：右键菜单开着的时候主队列的块不跑，
+            // 菜单顶上的实时读数要靠这个才能每秒更新
+            RunLoop.main.perform(inModes: [.common]) { self?.applySensors(reading) }
         }
     }
 

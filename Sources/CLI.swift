@@ -46,6 +46,18 @@ enum CLI {
         }
     }
 
+    /// 守护进程诊断（`--doctor`）：机器、守护进程的文件、launchd、进程、数据、日志一项项查一遍，
+    /// 换了一台 Mac 装上以后没有数据时，把这份报告发出来就能看出是哪一步没通
+    static func doctor() {
+        let report = DaemonDoctor.run()
+        print(report.summary)
+        print()
+        print(report.text)
+        print()
+        print("把上面这些内容整段拷下来发给开发者，就能看出是哪一步没通。")
+        exit(report.summary.hasPrefix("守护进程在正常出数据") ? 0 : 1)
+    }
+
     /// 列出 SMC 里所有温度键、风扇转速和整机功率的当前值（查一台机器上有哪些传感器时用）
     static func dumpSMC() {
         guard let smc = SMCReader() else {

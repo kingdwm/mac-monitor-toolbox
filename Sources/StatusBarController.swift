@@ -24,6 +24,12 @@ enum Settings {
         defaults.set(enabled, forKey: metric.statusKey)
     }
 
+    /// 菜单栏末尾的功率小曲线
+    static var statusSparkline: Bool {
+        get { bool("pb.status.sparkline", default: true) }
+        set { defaults.set(newValue, forKey: "pb.status.sparkline") }
+    }
+
     static func hudEnabled(_ metric: Metric) -> Bool {
         bool(metric.hudKey, default: true)
     }
@@ -72,18 +78,25 @@ enum Settings {
     }
 }
 
-/// 菜单栏文字、下拉面板、主窗口、桌面悬浮窗和右键菜单。
-final class StatusBarController: NSObject, NSPopoverDelegate {
+/// 菜单栏、下拉面板、主窗口、桌面悬浮窗和右键菜单。
+final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private let model: MonitorModel
     private let settings = SettingsStore()
     private let statusItem: NSStatusItem
+    private let canvas = StatusBarCanvas()
     private let popover = NSPopover()
+    /// 面板的状态（开着没、在哪一页、出场动画）；面板里的视图跟着它做动画
+    private let panelState = PanelState()
     private var dashboard: DashboardController?
     private var hud: NSPanel?
     private var cancellables = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
-
-    private let font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+    /// 打开面板、右键菜单或主窗口之前，前台是哪个 App；关掉之后把前台还给它
+    private var appToRestore: NSRunningApplication?
+    /// 正在显示的右键菜单（显示期间要留着它，才能在它关闭时做收尾）
+    private var contextMenu: NSMenu?
+    /// 图标颜色跟着变的"负载"：芯片功率的指数移动平均，单位 W
+    private var smoothedLoad: Double?
 
     init(model: MonitorModel) {
         self.model = model
@@ -91,18 +104,18 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         super.init()
 
         statusItem.autosaveName = "com.damowangking.powerbar"
-        if let button = statusItem.button {
-            button.target = self
-            button.action = #selector(statusItemClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
+        // 挂上自绘视图以后 statusItem.button 就是 nil 了，点击由视图自己转过来
+        statusItem.view = canvas
+        canvas.onClick = { [weak self] in self?.statusItemClicked() }
+        canvas.onRightClick = { [weak self] in self?.showContextMenu() }
 
-        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings) { [weak self] in
+        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState) { [weak self] in
             self?.showDashboard()
         })
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
+        panelState.onLayoutChange = { [weak self] in self?.fitPopover() }
 
         model.objectWillChange
             .sink { [weak self] _ in self?.scheduleRender() }
@@ -123,6 +136,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     // MARK: - 主窗口
 
     var dashboardVisible: Bool { dashboard?.isVisible ?? false }
+    /// 主窗口是不是当前窗口；AppDelegate 用它决定 ⌘Q、⌘H 要不要响应
+    var dashboardIsKey: Bool { dashboard?.isKey ?? false }
 
     /// 调试用：渲染模式下不显示菜单栏项，免得和正式运行的实例重复
     func hideStatusBarItem() {
@@ -133,6 +148,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         if dashboard == nil {
             dashboard = DashboardController(model: model, settings: settings)
         }
+        // 窗口关闭时把前台还给它打开之前的 App；面板随后自己关掉时就不要再还了，不然会把刚打开的窗口挤到后面
+        dashboard?.appToRestore = appToRestore
+        appToRestore = nil
         dashboard?.show()
     }
 
@@ -140,10 +158,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         if dashboard == nil {
             dashboard = DashboardController(model: model, settings: settings)
         }
+        dashboard?.appToRestore = appToRestore
+        appToRestore = nil
         dashboard?.toggle()
     }
 
-    // MARK: - 菜单栏文字
+    // MARK: - 菜单栏
 
     /// 模型每秒变十几次，每次都会通知过来；合并到下一轮主线程循环只重画一次
     private var renderScheduled = false
@@ -151,42 +171,97 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private func scheduleRender() {
         guard !renderScheduled else { return }
         renderScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+        // 挂在 run loop 的 common 模式上，而不是主队列：右键菜单开着的时候主队列的块不跑，
+        // 这样写菜单开着时状态栏照样每秒刷新
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            guard let self else { return }
             self.renderScheduled = false
             self.render()
             self.fitHUD()
         }
     }
 
-    private func render() {
-        guard let button = statusItem.button else { return }
-        let parts = Metric.allCases.compactMap { metric -> (String, NSColor)? in
+    /// 菜单栏这一刻要显示的内容
+    private func content() -> StatusBarContent {
+        let parts: [StatusPart] = Metric.allCases.compactMap { metric in
             guard Settings.statusEnabled(metric), metric.isAvailable(in: model) else { return nil }
             return statusPart(for: metric)
         }
-
-        // 全部关闭时只留一个小图标，保证还能点开设置
-        guard !parts.isEmpty else {
-            button.attributedTitle = NSAttributedString(string: "")
-            button.image = NSImage(systemSymbolName: "bolt.horizontal", accessibilityDescription: "PowerBar")
-            return
+        // 功率小曲线：开着这个开关、并且菜单栏里显示了功率读数时才画
+        let showsSparkline = Settings.statusSparkline && parts.contains { $0.group == .power }
+        var sparkline: [SparkPoint] = []
+        if showsSparkline, model.powerFresh {
+            let cpu = model.cpuHistory.suffix(StatusBarCanvas.sparkSeconds)
+            let gpu = model.gpuHistory.suffix(StatusBarCanvas.sparkSeconds)
+            sparkline = zip(cpu, gpu).map { SparkPoint(cpu: $0.value, gpu: $1.value) }
         }
-        button.image = nil
-
-        let title = NSMutableAttributedString()
-        for (index, part) in parts.enumerated() {
-            if index > 0 {
-                title.append(NSAttributedString(string: "   ", attributes: [.font: font]))
-            }
-            title.append(NSAttributedString(string: part.0, attributes: [.font: font, .foregroundColor: part.1]))
+        // 图标颜色跟着芯片负载走；取移动平均，颜色不会一秒一跳
+        if model.powerFresh, let load = model.chipMW.map({ Double($0) }) {
+            smoothedLoad = smoothedLoad.map { $0 + (load / 1000 - $0) * 0.3 } ?? load / 1000
         }
-        button.attributedTitle = title
-        button.toolTip = "PowerBar：CPU/GPU 功率、频率与温度、整机功率、内存、网络（左键详情，右键菜单）"
+        let stress: StressBadge? = model.stressRunning
+            ? StressBadge(progress: model.stressDuration.map { min(1, model.stressElapsed / $0) }, text: Fmt.clock(model.stressElapsed))
+            : nil
+        let summary = parts.map { "\($0.label) \($0.value)" }.joined(separator: "，")
+        return StatusBarContent(parts: parts, iconColor: Self.loadColor(smoothedLoad, fresh: model.powerFresh), sparkline: sparkline,
+                                showsSparkline: showsSparkline, stress: stress, summary: summary.isEmpty ? "PowerBar" : summary)
     }
 
-    /// 菜单栏里温度文字的颜色：正常黑、偏热橙、过热红
-    private func heatNSColor(_ celsius: Double) -> NSColor {
+    private func render() {
+        if canvas.update(content()) {
+            canvas.setFrameSize(NSSize(width: canvas.width, height: StatusBarCanvas.height))
+            statusItem.length = canvas.width
+        }
+    }
+
+    /// 按芯片功耗给图标上色：轻载是绿色，越跑越热越往黄、橙、红走
+    private static func loadColor(_ watts: Double?, fresh: Bool) -> NSColor {
+        guard fresh, let watts else { return .tertiaryLabelColor }
+        let ratio = min(1, max(0, watts / 120))
+        let stops: [(Double, NSColor)] = [(0, .systemGreen), (0.35, .systemYellow), (0.7, .systemOrange), (1, .systemRed)]
+        for (from, to) in zip(stops, stops.dropFirst()) where ratio <= to.0 {
+            return blend(from.1, to.1, (ratio - from.0) / (to.0 - from.0))
+        }
+        return .systemRed
+    }
+
+    private static func blend(_ from: NSColor, _ to: NSColor, _ t: Double) -> NSColor {
+        guard let a = from.usingColorSpace(.deviceRGB), let b = to.usingColorSpace(.deviceRGB) else { return to }
+        return NSColor(srgbRed: a.redComponent + (b.redComponent - a.redComponent) * t,
+                       green: a.greenComponent + (b.greenComponent - a.greenComponent) * t,
+                       blue: a.blueComponent + (b.blueComponent - a.blueComponent) * t, alpha: 1)
+    }
+
+    private func statusPart(for metric: Metric) -> StatusPart {
+        let missing = "--"
+        switch metric {
+        case .cpuPower:
+            return StatusPart(label: "CPU", value: model.cpuMW.map(Fmt.wattsShort) ?? missing, color: .systemOrange, group: .power)
+        case .gpuPower:
+            return StatusPart(label: "GPU", value: model.gpuMW.map(Fmt.wattsShort) ?? missing, color: .systemGreen, group: .power)
+        case .cpuFreq:
+            return StatusPart(label: "CPU", value: model.cpuMHz.map(Fmt.freqShort) ?? missing, color: .systemOrange, group: .frequency)
+        case .gpuFreq:
+            return StatusPart(label: "GPU", value: model.gpuMHz.map(Fmt.freqShort) ?? missing, color: .systemGreen, group: .frequency)
+        case .cpuTemp:
+            return StatusPart(label: "CPU", value: model.cpuTemp.map(Fmt.tempShort) ?? missing, color: heatNSColor(model.cpuTemp), group: .temperature)
+        case .gpuTemp:
+            return StatusPart(label: "GPU", value: model.gpuTemp.map(Fmt.tempShort) ?? missing, color: heatNSColor(model.gpuTemp), group: .temperature)
+        case .ssdTemp:
+            return StatusPart(label: "硬盘", value: model.ssdTemp.map(Fmt.tempShort) ?? missing, color: .labelColor, group: .temperature)
+        case .systemPower:
+            return StatusPart(label: "整机", value: model.systemPower.map { Fmt.wattsShort(Int($0 * 1000)) } ?? missing,
+                              color: .systemPurple, group: .system)
+        case .memory:
+            return StatusPart(label: "内存", value: Fmt.bytesShort(model.mem.used), color: .systemBlue, group: .memory)
+        case .network:
+            return StatusPart(label: "网络", value: "↓" + Fmt.rateShort(model.netIn) + " ↑" + Fmt.rateShort(model.netOut), color: .labelColor, group: .network)
+        }
+    }
+
+    /// 菜单栏里温度文字的颜色：正常黑、偏热橙、过热红；读不到时是浅灰
+    private func heatNSColor(_ celsius: Double?) -> NSColor {
+        guard let celsius else { return .secondaryLabelColor }
         switch Fmt.heat(celsius) {
         case .normal: return .labelColor
         case .warm: return .systemOrange
@@ -194,37 +269,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func statusPart(for metric: Metric) -> (String, NSColor)? {
-        switch metric {
-        case .cpuPower:
-            return ("CPU " + (model.cpuMW.map(Fmt.wattsShort) ?? "--"), model.cpuMW == nil ? .secondaryLabelColor : .systemOrange)
-        case .gpuPower:
-            return ("GPU " + (model.gpuMW.map(Fmt.wattsShort) ?? "--"), model.gpuMW == nil ? .secondaryLabelColor : .systemGreen)
-        case .cpuFreq:
-            return ("CPU " + (model.cpuMHz.map(Fmt.freqShort) ?? "--"), model.cpuMHz == nil ? .secondaryLabelColor : .systemOrange)
-        case .gpuFreq:
-            return ("GPU " + (model.gpuMHz.map(Fmt.freqShort) ?? "--"), model.gpuMHz == nil ? .secondaryLabelColor : .systemGreen)
-        case .cpuTemp:
-            return ("CPU " + (model.cpuTemp.map(Fmt.tempShort) ?? "--"), model.cpuTemp.map(heatNSColor) ?? .secondaryLabelColor)
-        case .gpuTemp:
-            return ("GPU " + (model.gpuTemp.map(Fmt.tempShort) ?? "--"), model.gpuTemp.map(heatNSColor) ?? .secondaryLabelColor)
-        case .ssdTemp:
-            return ("硬盘 " + (model.ssdTemp.map(Fmt.tempShort) ?? "--"), .labelColor)
-        case .systemPower:
-            return ("整机 " + (model.systemPower.map { Fmt.wattsShort(Int($0 * 1000)) } ?? "--"), .systemPurple)
-        case .memory:
-            return ("内存 " + Fmt.bytesShort(model.mem.used), .systemBlue)
-        case .network:
-            return ("↓" + Fmt.rateShort(model.netIn) + " ↑" + Fmt.rateShort(model.netOut), .labelColor)
-        }
-    }
-
     // MARK: - 点击
 
-    @objc private func statusItemClicked() {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showContextMenu()
-        } else if popover.isShown {
+    private func statusItemClicked() {
+        if popover.isShown {
             popover.performClose(nil)
         } else {
             showPopover()
@@ -232,31 +280,106 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     private func showPopover() {
-        guard let button = statusItem.button, let view = popover.contentViewController?.view else { return }
-        view.layoutSubtreeIfNeeded()
-        popover.contentSize = view.fittingSize
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        rememberFrontmostApp()
+        fitPopover(force: true)
+        canvas.highlighted = true
+        panelState.prepareToShow()
+        panelState.shown = true
+        popover.show(relativeTo: canvas.bounds, of: canvas, preferredEdge: .minY)
         popover.contentViewController?.view.window?.becomeKey()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        canvas.highlighted = false
+        panelState.shown = false
+        restoreActivation()
+    }
+
+    /// 按内容重新量面板的尺寸。force 时面板还没打开也要量
+    private func fitPopover(force: Bool = false) {
+        guard force || popover.isShown, let view = popover.contentViewController?.view else { return }
+        view.layoutSubtreeIfNeeded()
+        let size = view.fittingSize
+        guard abs(size.height - popover.contentSize.height) > 0.5 || abs(size.width - popover.contentSize.width) > 0.5 else { return }
+        popover.contentSize = size
     }
 
     private func showContextMenu() {
         let menu = NSMenu()
-        menu.addItem(withTitle: "主窗口", action: #selector(toggleDashboardAction), keyEquivalent: "").state = dashboardVisible ? .on : .off
-        menu.addItem(withTitle: "桌面悬浮窗", action: #selector(toggleHUD), keyEquivalent: "").state = Settings.hud ? .on : .off
-        menu.addItem(withTitle: "开机自动启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "").state = LaunchAgent.isEnabled ? .on : .off
+        menu.delegate = self
+        // 顶上一栏是实时读数，菜单开着的时候每秒刷新
+        let header = NSMenuItem()
+        header.view = MenuHeaderView(model: model)
+        menu.addItem(header)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "释放内存", action: #selector(releaseMemory), keyEquivalent: "")
-        let stressTitle = model.stressRunning ? "停止烤机" : (Settings.stressDuration.map { "烤机 \(Fmt.duration($0))" } ?? "烤机（手动停止）")
-        let stressItem = menu.addItem(withTitle: stressTitle, action: #selector(toggleStress), keyEquivalent: "")
-        stressItem.state = model.stressRunning ? .on : .off
-        menu.addItem(withTitle: "打开活动监视器", action: #selector(openActivityMonitor), keyEquivalent: "")
+        func add(_ title: String, _ symbol: String, _ action: Selector, state: NSControl.StateValue = .off) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.image = MainMenu.icon(symbol)
+            item.state = state
+        }
+        add("主窗口", "macwindow", #selector(toggleDashboardAction), state: dashboardVisible ? .on : .off)
+        add("桌面悬浮窗", "rectangle.on.rectangle", #selector(toggleHUD), state: Settings.hud ? .on : .off)
+        add("开机自动启动", "power", #selector(toggleLaunchAtLogin), state: LaunchAgent.isEnabled ? .on : .off)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 PowerBar", action: #selector(quit), keyEquivalent: "q")
+        add("释放内存", "memorychip", #selector(releaseMemory))
+        add(model.stressRunning ? "停止烤机" : (Settings.stressDuration.map { "烤机 \(Fmt.duration($0))" } ?? "烤机（手动停止）"),
+            "flame", #selector(toggleStress), state: model.stressRunning ? .on : .off)
+        add("打开活动监视器", "waveform.path.ecg", #selector(openActivityMonitor))
+        menu.addItem(.separator())
+        // 不给这一项加快捷键：菜单开着时按 ⌘Q 多半是想关掉菜单
+        add("退出 PowerBar", "xmark.circle", #selector(quit))
 
-        // 临时挂上菜单并点击，菜单关闭后再摘掉，避免状态栏项变成"点击即出菜单"模式
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        // popUp 会一直卡到菜单关闭为止
+        rememberFrontmostApp()
+        contextMenu = menu
+        lastMenuInfo = "条目 \(menu.items.count) 项，带头部实时读数=\(menu.items.first?.view is MenuHeaderView ? 1 : 0)，带图标=\(menu.items.filter { $0.image != nil }.count)"
+        canvas.highlighted = true
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: canvas.bounds.maxY + 6), in: canvas)
+        canvas.highlighted = false
+        contextMenu = nil
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        (menu.items.first?.view as? MenuHeaderView)?.stop()
+        contextMenu = nil
+        canvas.highlighted = false
+        restoreActivation()
+    }
+
+    /// 调试用：上一次右键菜单的样子
+    private(set) var lastMenuInfo = "(没弹出过)"
+
+    /// 记下现在的前台 App（不是 PowerBar 自己的话），等面板或菜单关掉后把前台还给它
+    private func rememberFrontmostApp() {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            appToRestore = front
+        }
+    }
+
+    /// PowerBar 是带程序坞图标的普通 App，点过面板或菜单以后常常还留在前台：用户接着按 ⌘Q 想退出别的程序，
+    /// 退掉的却是 PowerBar，状态栏就这样"过一会没了"。所以面板或菜单一关，就把前台还给之前的 App。
+    private func restoreActivation() {
+        // PowerBar 本来就不在前台时没什么可还的，记下的那个 App 也别留着，免得下次打开主窗口时把前台还给一个过时的
+        guard NSApp.isActive else {
+            appToRestore = nil
+            return
+        }
+        guard let app = appToRestore else { return }
+        appToRestore = nil
+        guard !app.isTerminated else { return }
+        Self.yieldActivation(to: app)
+    }
+
+    /// PowerBar 在前台时把前台让给另一个 App。macOS 14 起要两步一起做才生效：先声明让出，再请它激活
+    static func yieldActivation(to app: NSRunningApplication) {
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        } else {
+            NSApp.deactivate()
+            app.activate(options: [])
+        }
     }
 
     @objc private func toggleDashboardAction() {
@@ -284,6 +407,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func openActivityMonitor() {
+        // 活动监视器打开后自己会到前台，不用再把前台还给之前的 App
+        appToRestore = nil
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
     }
 
@@ -340,7 +465,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         return panel
     }
 
-    /// 调试用：`--render` 模式下把主窗口、面板、悬浮窗各渲染成一张图片，并打印历史数据的统计
+    // MARK: - 调试
+
+    /// 调试用：`--render` 模式下把菜单栏、主窗口、面板、悬浮窗各渲染成图片，并打印历史数据的统计
     @MainActor
     func renderSnapshots(to path: String) {
         func write(_ image: NSImage?, to file: String) {
@@ -358,23 +485,70 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 print("写入失败：\(file) \(error)")
             }
         }
+        // 倍率默认 1；设 POWERBAR_RENDER_SCALE=2 出两倍图（README 里的界面图用它）
         func render<V: View>(_ view: V, width: CGFloat, height: CGFloat?) -> NSImage? {
-            let renderer = ImageRenderer(content: view)
+            let renderer = ImageRenderer(content: view.environment(\.colorScheme, .light))
             renderer.proposedSize = ProposedViewSize(width: width, height: height)
-            renderer.scale = 1
+            renderer.scale = ProcessInfo.processInfo.environment["POWERBAR_RENDER_SCALE"].flatMap { Double($0) } ?? 1
             return renderer.nsImage
         }
-        // 离屏渲染不会画窗口背景，这里自己垫一层，否则黑色文字落在透明底上看不见
-        let background = Color(nsColor: .windowBackgroundColor)
+        // 离屏渲染不会画窗口背景，这里自己垫一层，否则黑色文字落在透明底上看不见；统一按浅色外观出图
+        let light = NSAppearance(named: .aqua)!
+        let dark = NSAppearance(named: .darkAqua)!
+        let background = Color(nsColor: Self.resolved(.windowBackgroundColor, light))
         let base = path.hasSuffix(".png") ? String(path.dropLast(4)) : path
-        write(render(DashboardContent(model: model, settings: settings, installState: InstallState(), chartRange: .constant(120))
+        // POWERBAR_BENCH=1：量一下菜单栏每秒更新一次、重画一次各要多少毫秒
+        if ProcessInfo.processInfo.environment["POWERBAR_BENCH"] != nil {
+            let content = self.content()
+            var start = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<300 { canvas.update(content) }
+            let update = (CFAbsoluteTimeGetCurrent() - start) * 1000 / 300
+            let size = canvas.frame.size
+            if let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
+                bitmap.size = size
+                NSGraphicsContext.saveGraphicsState()
+                let context = NSGraphicsContext(bitmapImageRep: bitmap)
+                NSGraphicsContext.current = context
+                start = CFAbsoluteTimeGetCurrent()
+                for _ in 0..<300 { canvas.displayIgnoringOpacity(canvas.bounds, in: context!) }
+                NSGraphicsContext.restoreGraphicsState()
+                let draw = (CFAbsoluteTimeGetCurrent() - start) * 1000 / 300
+                print(String(format: "bench 菜单栏 宽 %.0f：更新 %.3f ms，重画 %.3f ms（每秒各一次）", size.width, update, draw))
+            }
+        }
+        // 菜单栏：浅色、深色、按下高亮三种样子
+        write(Self.snapshot(canvas, appearance: .aqua, background: Self.resolved(.windowBackgroundColor, light)), to: base + "-status-light.png")
+        write(Self.snapshot(canvas, appearance: .darkAqua, background: Self.resolved(.underPageBackgroundColor, dark)), to: base + "-status-dark.png")
+        canvas.highlighted = true
+        write(Self.snapshot(canvas, appearance: .aqua, background: Self.resolved(.windowBackgroundColor, light)), to: base + "-status-pressed.png")
+        canvas.highlighted = false
+        write(Self.snapshot(MenuHeaderView(model: model), appearance: .aqua, background: Self.resolved(.controlBackgroundColor, light)), to: base + "-menu-header.png")
+        // 没有功率数据时提示条会自己查原因；离屏渲染不会触发 onAppear，主队列的块在这里也跑不了，所以直接同步查一遍
+        //（调试：POWERBAR_POWER_FILE 指向一个不存在的文件就能看到提示条）
+        let installState = InstallState()
+        if !model.powerFresh {
+            let report = DaemonDoctor.run()
+            installState.diagnosis = report.summary
+            installState.report = report
+            print("提示条诊断：" + report.summary)
+        }
+        write(render(DashboardContent(model: model, settings: settings, installState: installState, chartRange: .constant(120))
                         .frame(width: 1000)
                         .background(background),
                     width: 1000, height: nil), to: base + ".png")
-        write(render(PopoverView(model: model, settings: settings, onOpenDashboard: {})
-                        .frame(width: 360)
-                        .background(background),
-                    width: 360, height: nil), to: base + "-popover.png")
+        // 面板两个页面各渲染一张
+        for tab in PanelTab.allCases {
+            panelState.tab = tab
+            panelState.prepareToShow()
+            panelState.appeared = true
+            write(render(PopoverView(model: model, settings: settings, state: panelState, onOpenDashboard: {})
+                            .frame(width: 380)
+                            .background(background),
+                        width: 380, height: nil), to: base + "-popover" + (tab == .monitor ? "" : "-settings") + ".png")
+        }
+        panelState.tab = .monitor
         write(render(HUDView(model: model, settings: settings)
                         .padding(12)
                         .background(background),
@@ -395,33 +569,137 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             "硬盘 \(model.ssdTemp.map { String(format: "%.1f", $0) } ?? "-")",
         ].joined(separator: " | "))
         print("fans \(model.fans) rpm, systemPower \(model.systemPower.map { String(format: "%.2f W", $0) } ?? "-"), stress running=\(model.stressRunning) elapsed=\(String(format: "%.0f", model.stressElapsed))s")
-        print("status \"\(statusItem.button?.title ?? "<nil>")\"")
+        print("status 宽 \(Int(canvas.width))：\"\(canvas.summary)\"")
     }
 
-    /// 调试用：验证状态栏文字、下拉面板、主窗口和悬浮窗都能正常构建
-    func selfTest() {
-        render()
-        let title = statusItem.button?.title ?? "<nil>"
-        let width = statusItem.button?.frame.width ?? 0
+    /// 动态颜色（随深浅外观变的那些）在指定外观下的实际值
+    private static func resolved(_ color: NSColor, _ appearance: NSAppearance) -> NSColor {
+        var result = color
+        appearance.performAsCurrentDrawingAppearance { result = color.usingColorSpace(.deviceRGB) ?? color }
+        return result
+    }
 
+    /// 把不在窗口里的视图按指定的外观画成图片
+    private static func snapshot(_ view: NSView, appearance: NSAppearance.Name, background: NSColor) -> NSImage? {
+        let size = view.frame.size
+        guard size.width > 1, size.height > 1,
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        bitmap.size = size
+        let previous = view.appearance
+        view.appearance = NSAppearance(named: appearance)
+        defer { view.appearance = previous }
+        NSGraphicsContext.saveGraphicsState()
+        let context = NSGraphicsContext(bitmapImageRep: bitmap)
+        NSGraphicsContext.current = context
+        // 动态颜色（文字、背景）按指定的外观来解析，而不是按系统现在用的外观
+        NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
+            background.setFill()
+            NSRect(origin: .zero, size: size).fill()
+            view.displayIgnoringOpacity(view.bounds, in: context!)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: size)
+        image.addRepresentation(bitmap)
+        return image
+    }
+
+    /// 调试用：把面板打开并一直开着；2 秒后往 stderr 报一下它是不是真的开着
+    func debugShowPopover() {
         showPopover()
-        let popoverSize = popover.contentSize
-        let popoverWindow = popover.contentViewController?.view.window != nil
-        popover.performClose(nil)
+        Self.after(2) {
+            let text = "popover shown=\(self.popover.isShown ? 1 : 0) active=\(NSApp.isActive ? 1 : 0)\n"
+            FileHandle.standardError.write(text.data(using: .utf8)!)
+        }
+    }
 
-        let openedAtLaunch = dashboardVisible
-        showDashboard()
-        let dashboardSize = dashboard?.contentSize ?? .zero
-        let dashboardWindow = dashboard?.isVisible ?? false
+    /// 调试用：验证菜单栏、下拉面板、右键菜单、主窗口和悬浮窗都能正常构建，
+    /// 并且面板和菜单关掉以后 PowerBar 不再留在前台（留在前台的话，用户按 ⌘Q 会把它退掉）
+    func selfTest() {
+        let statusSummary = canvas.summary
+        let statusWidth = canvas.width
+        let started = Self.activeInfo()
+        // 拿访达当"之前的程序"：先把它叫到前台，模拟用户正在用别的程序时点了状态栏
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.activate()
+        Self.after(0.8) {
+            let beforePopover = Self.activeInfo()
+            self.showPopover()
+            let popoverSize = self.popover.contentSize
+            Self.after(1.2) {
+                let duringPopover = Self.activeInfo()
+                let popoverOpen = self.popover.isShown && self.canvas.highlighted
+                self.popover.performClose(nil)
+                Self.after(0.8) {
+                    let afterPopover = Self.activeInfo()
+                    // popUp 会一直卡到菜单关闭为止，采样和收起菜单都只能靠定时器
+                    self.duringMenu = "(没采到)"
+                    Self.after(0.7) { self.duringMenu = Self.activeInfo() }
+                    Self.after(1.5) { self.contextMenu?.cancelTracking() }
+                    self.showContextMenu()
+                    Self.after(0.5) {
+                        let afterMenu = Self.activeInfo()
+                        let menuInfo = self.lastMenuInfo
+                        self.showDashboard()
+                        Self.after(0.8) {
+                            let duringDashboard = Self.activeInfo()
+                            let dashboardSize = self.dashboard?.contentSize ?? .zero
+                            let dashboardVisible = self.dashboard?.isVisible ?? false
+                            // 程序菜单里的"退出"：主窗口是当前窗口时才可用
+                            let quitWithDashboard = Self.quitItemEnabled()
+                            self.dashboard?.appToRestore = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+                            self.dashboard?.close()
+                            Self.after(0.8) {
+                                let afterDashboard = Self.activeInfo()
+                                Settings.hud = true
+                                let hudFrame = self.hud?.frame ?? .zero
+                                let hudView = self.hud?.contentView != nil
+                                Settings.hud = false
+                                let quitWithoutDashboard = Self.quitItemEnabled()
+                                // 模拟用户在没有主窗口时按 ⌘Q：修复后进程应该还在
+                                if let keyQ = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                                                               characters: "q", charactersIgnoringModifiers: "q", isARepeat: false, keyCode: 12) {
+                                    NSApp.mainMenu?.performKeyEquivalent(with: keyQ)
+                                }
+                                let aliveAfterCmdQ = "还在运行"
 
-        Settings.hud = true
-        let hudFrame = hud?.frame ?? .zero
-        let hudView = hud?.contentView != nil
-        Settings.hud = false
+                                // 写 stderr：NSLog 在 stderr 不是终端时只进系统日志，命令行里看不到
+                                let report = String(format: "PowerBar selfTest 菜单栏宽=%.0f 读数=%@\n  面板=%@ 打开=%d  主窗口=%@ 可见=%d  悬浮窗=%@ 视图=%d\n  右键菜单：%@\n  程序菜单的退出项：主窗口开着时可用=%d，关掉后可用=%d，这时按 ⌘Q 后进程=%@\n  active: start=%@\n  active: before popover=%@\n  active: popover open=%@\n  active: popover closed=%@\n  active: menu tracking=%@\n  active: menu closed=%@\n  active: dashboard open=%@\n  active: dashboard closed=%@\n",
+                                                    statusWidth, statusSummary,
+                                                    NSStringFromSize(popoverSize), popoverOpen ? 1 : 0,
+                                                    NSStringFromSize(dashboardSize), dashboardVisible ? 1 : 0,
+                                                    NSStringFromRect(hudFrame), hudView ? 1 : 0,
+                                                    menuInfo,
+                                                    quitWithDashboard ? 1 : 0, quitWithoutDashboard ? 1 : 0, aliveAfterCmdQ,
+                                                    started, beforePopover, duringPopover, afterPopover, self.duringMenu, afterMenu,
+                                                    duringDashboard, afterDashboard)
+                                FileHandle.standardError.write(report.data(using: .utf8)!)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-        NSLog("PowerBar selfTest title=\"%@\" width=%.0f popover=%@ window=%d dashboard=%@ visible=%d openedAtLaunch=%d hud=%@ view=%d dock=%d",
-              title, width, NSStringFromSize(popoverSize), popoverWindow ? 1 : 0,
-              NSStringFromSize(dashboardSize), dashboardWindow ? 1 : 0, openedAtLaunch ? 1 : 0,
-              NSStringFromRect(hudFrame), hudView ? 1 : 0, NSApp.activationPolicy() == .regular ? 1 : 0)
+    /// 程序菜单里的"退出"现在可不可用（先让菜单把各项校验一遍）
+    private static func quitItemEnabled() -> Bool {
+        let menu = NSApp.mainMenu?.items.first?.submenu
+        menu?.update()
+        return menu?.items.first { $0.action == #selector(AppDelegate.quit) }?.isEnabled ?? false
+    }
+
+    /// 延后执行。用定时器而不是 asyncAfter：右键菜单跟踪期间主队列的块不跑，挂在 common 模式上的定时器才会触发
+    private static func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) {
+        RunLoop.main.add(Timer(timeInterval: seconds, repeats: false) { _ in block() }, forMode: .common)
+    }
+
+    /// 调试用：右键菜单跟踪期间采到的前台信息
+    private var duringMenu = ""
+
+    private static func activeInfo() -> String {
+        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+        return "PowerBarActive=\(NSApp.isActive ? 1 : 0) frontmost=\(front)"
     }
 }

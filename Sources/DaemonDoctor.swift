@@ -1,0 +1,181 @@
+import AppKit
+import Foundation
+
+/// 守护进程为什么没数据：一项项查下来，给出一份看得懂的报告。
+/// 主窗口的提示条用它显示原因；命令行 `--doctor` 打印的是同一份。
+enum DaemonDoctor {
+    static let label = "com.damowangking.powerbar.powerd"
+    static let scriptPath = "/usr/local/lib/powerbar/powerbar-powerd.sh"
+    static let plistPath = "/Library/LaunchDaemons/\(label).plist"
+
+    struct Report {
+        /// 一句话的结论
+        let summary: String
+        /// 给人看的完整报告
+        let text: String
+
+        /// 提示条里显示的几行要点：机器、守护进程的各项检查、错误日志的最后几行（结论另起一行显示，这里不重复）
+        var brief: String {
+            let lines = text.split(separator: "\n").map(String.init)
+            let keys = ["机器", "守护进程", "launchd", "进程", "数据"]
+            var picked = lines.filter { line in keys.contains { line.hasPrefix($0) } }
+            if let start = lines.firstIndex(where: { $0.hasPrefix("错误日志") }) {
+                picked += lines[(start + 1)...].filter { !$0.contains("（空的）") }.suffix(3)
+            }
+            return picked.joined(separator: "\n")
+        }
+    }
+
+    /// 会跑几个外部命令，放到后台队列里调用
+    static func run() -> Report {
+        var lines: [String] = []
+        func line(_ text: String) {
+            lines.append(text)
+        }
+
+        // 机器
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let model = command("/usr/sbin/sysctl", ["-n", "hw.model"]).output.trimmed
+        let chip = command("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]).output.trimmed
+        let architecture = command("/usr/bin/uname", ["-m"]).output.trimmed
+        let appleSilicon = architecture == "arm64"
+        line("机器：\(model)，\(chip)，macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)（\(architecture)）")
+
+        // 守护进程的文件
+        let scriptInstalled = FileManager.default.fileExists(atPath: scriptPath)
+        let plistInstalled = FileManager.default.fileExists(atPath: plistPath)
+        let powermetricsExists = FileManager.default.isExecutableFile(atPath: "/usr/bin/powermetrics")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        line("PowerBar：版本 \(version)，从 \(Bundle.main.bundlePath) 运行")
+        line("守护进程：采集脚本 \(scriptInstalled ? "已安装" : "没有")；启动项 \(plistInstalled ? "已安装" : "没有")；powermetrics \(powermetricsExists ? "在" : "找不到")")
+
+        // launchd
+        let launchd = command("/bin/launchctl", ["print", "system/\(label)"])
+        var launchdLine = "没加载（launchctl 里找不到这个服务）"
+        if launchd.status == 0 {
+            let pid = capture("pid = ([0-9]+)", launchd.output)
+            let exitCode = capture("last exit code = (.+)", launchd.output)
+            launchdLine = "已加载" + (pid.map { "，进程号 \($0)" } ?? "") + (exitCode.map { "，\($0)" } ?? "")
+        } else if plistInstalled {
+            launchdLine = "启动项文件在，但 launchd 里没有这个服务：\(launchd.output.trimmed)"
+        }
+        line("launchd：\(launchdLine)")
+
+        // 进程
+        let processes = command("/bin/ps", ["-axo", "pid=,user=,command="]).output
+            .split(separator: "\n").map(String.init)
+            .filter { $0.contains("powerbar-powerd") || $0.contains("/usr/bin/powermetrics") }
+        let daemonRunning = processes.contains { $0.contains("powerbar-powerd") }
+        let powermetricsRunning = processes.contains { $0.contains("powermetrics") }
+        line("进程：守护进程\(daemonRunning ? "在运行" : "不在运行")，powermetrics\(powermetricsRunning ? "在运行" : "不在运行")")
+        for process in processes {
+            line("  \(process.trimmed)")
+        }
+
+        // 数据文件
+        var dataLine = "没有 \(PowerReader.path)"
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: PowerReader.path) {
+            let modified = (attributes[.modificationDate] as? Date).map { String(format: "%.0f 秒前更新", Date().timeIntervalSince($0)) } ?? "不知道什么时候更新"
+            if let reading = PowerReader.read() {
+                dataLine = "有，\(modified)，\(reading.isFresh ? "是新的" : "已经过期")；内容：CPU \(reading.sample.cpuMW) mW，GPU \(reading.sample.gpuMW) mW"
+            } else {
+                dataLine = "有，\(modified)，但读不出内容"
+            }
+        }
+        line("数据：\(dataLine)")
+
+        // 守护进程自己写的运行情况和错误日志
+        line("运行情况（daemon.status）：")
+        if let status = read("/usr/local/var/powerbar/daemon.status") {
+            for entry in status.split(separator: "\n") {
+                line("  " + entry.trimmingCharacters(in: .whitespaces))
+            }
+        } else {
+            line("  没有 daemon.status（守护进程从来没跑起来过，或者输出目录不对）")
+        }
+        line("累计采样数：\(read("/usr/local/var/powerbar/sample.count") ?? "没有（一个采样都没写出过）")")
+        let log = read("/usr/local/var/powerbar/powerd.err", tail: 12)
+        line("错误日志（powerd.err 的最后几行）：")
+        if let log, !log.isEmpty {
+            for entry in log.split(separator: "\n") {
+                line("  \(entry)")
+            }
+        } else {
+            line("  （空的）")
+        }
+        // powermetrics 在这台机器上实际输出了什么：格式和脚本对不上时一眼就能看出来
+        if let sample = read("/usr/local/var/powerbar/powermetrics-sample.txt", head: 18) {
+            line("powermetrics 的原始输出（最近一个采样的前几行）：")
+            for entry in sample.split(separator: "\n") {
+                line("  \(entry)")
+            }
+        }
+
+        // 结论
+        let summary: String
+        if !appleSilicon {
+            summary = "这台 Mac 不是 Apple 芯片（\(architecture)），PowerBar 只支持 Apple 芯片的机器。"
+        } else if let reading = PowerReader.read(), reading.isFresh {
+            summary = "守护进程在正常出数据。"
+        } else if !powermetricsExists {
+            summary = "系统的 /usr/bin/powermetrics 不在了，这台机器采不了功率。"
+        } else if !scriptInstalled || !plistInstalled {
+            summary = "守护进程还没装上：点「安装守护进程」，输入管理员密码。装过了还这样，就是安装脚本在那台机器上失败了，看下面的错误信息。"
+        } else if launchd.status != 0 {
+            summary = "守护进程的文件装上了，但没有加载进系统（launchd 里找不到）：多半是加载时出了错。点「重新安装守护进程」试一次，还不行就把诊断信息发出来。"
+        } else if !daemonRunning {
+            summary = "守护进程加载了，但进程不在运行：它启动后大概立刻退出了。看下面的运行情况和错误日志。"
+        } else if !powermetricsRunning {
+            summary = "守护进程在跑，但 powermetrics 没在跑：它在这台机器上跑不起来。看错误日志里 powermetrics 报的错。"
+        } else if PowerReader.read() == nil {
+            summary = "守护进程和 powermetrics 都在跑，但没有写出数据：powermetrics 的输出和这台机器的系统版本对不上。看错误日志和运行情况。"
+        } else {
+            summary = "数据文件在更新，但 App 没有读到新的数据。把这份诊断信息发出来。"
+        }
+        line("结论：\(summary)")
+        return Report(summary: summary, text: lines.joined(separator: "\n"))
+    }
+
+    /// 跑一个命令，返回退出码和输出
+    private static func command(_ launchPath: String, _ arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: launchPath)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            return (-1, "跑不起来：\(error)")
+        }
+        // 先把输出读完再等它退出，免得输出太多把管道塞满、卡住
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// 从文本里取出第一个符合正则的捕获组
+    private static func capture(_ pattern: String, _ text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range]).trimmed
+    }
+
+    /// 读一个文本文件；head / tail 给了就只取开头或最后几行
+    private static func read(_ path: String, head: Int? = nil, tail: Int? = nil) -> String? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if let head { lines = Array(lines.prefix(head)) }
+        if let tail { lines = Array(lines.suffix(tail)) }
+        return lines.joined(separator: "\n").trimmed
+    }
+}
+
+private extension String {
+    var trimmed: String {
+        trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

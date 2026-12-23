@@ -57,15 +57,23 @@ struct DashboardContent: View {
                 Text("CPU/GPU 功率、频率与温度 · 每个核心的频率与温度 · 整机功率 · 内存 · 网络 · 一键烤机").font(.caption).foregroundColor(.secondary)
             }
             Spacer()
-            Picker("时间范围", selection: $chartRange) {
-                Text("2 分钟").tag(120)
-                Text("10 分钟").tag(600)
-                Text("30 分钟").tag(1800)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 230)
-            .help("曲线显示最近多长时间的数据")
+            status
+            SegmentedTabs(options: [120, 600, 1800],
+                          title: { $0 == 120 ? "2 分钟" : $0 == 600 ? "10 分钟" : "30 分钟" },
+                          selection: $chartRange)
+                .frame(width: 230)
+                .help("曲线显示最近多长时间的数据")
+        }
+    }
+
+    /// 右上角的状态：烤机时红灯一明一暗，平时是静止的绿点
+    @ViewBuilder private var status: some View {
+        if model.stressRunning {
+            StatusPill(text: "烤机 \(Fmt.clock(model.stressElapsed))", color: .red)
+        } else if model.powerFresh {
+            StatusPill(text: "守护进程运行中", color: .green, active: false)
+        } else {
+            StatusPill(text: "守护进程未运行", color: .orange, active: false)
         }
     }
 }
@@ -74,11 +82,18 @@ struct DashboardContent: View {
 
 private struct Card<Content: View>: View {
     let title: String
+    let symbol: String
+    let tint: Color
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.headline)
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(tint)
+                Text(title).font(.headline)
+            }
             content
         }
         .padding(16)
@@ -91,12 +106,7 @@ private struct Card<Content: View>: View {
 private func tile(_ title: String, _ value: String, _ color: Color) -> some View {
     VStack(alignment: .leading, spacing: 2) {
         Text(title).font(.caption).foregroundColor(.secondary)
-        Text(value)
-            .font(.system(size: 22, weight: .semibold, design: .rounded))
-            .monospacedDigit()
-            .foregroundColor(color)
-            .lineLimit(1)
-            .minimumScaleFactor(0.6)
+        ValueText(text: value, color: color, font: .system(size: 22, weight: .semibold, design: .rounded))
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(10)
@@ -130,14 +140,6 @@ private func niceCeil(_ value: Double) -> Double {
 /// 频率柱的纵轴参考值（MHz）；固定下来柱子高度才稳定
 private let coreFrequencyScale = 5000.0
 
-private func clusterColor(_ name: String) -> Color {
-    switch name {
-    case "P0": return .orange
-    case "P1": return .teal
-    default: return .pink
-    }
-}
-
 // MARK: - 功率与频率
 
 private struct PowerCard: View {
@@ -145,7 +147,7 @@ private struct PowerCard: View {
     let range: Int
 
     var body: some View {
-        Card(title: "功率与频率") {
+        Card(title: "功率与频率", symbol: "bolt.fill", tint: .orange) {
             // 第一行是芯片里的三块和它们的合计；第二行开头两个是"芯片合计 + 其他功率 = 整机功率"
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 tile("CPU 功率", model.cpuMW.map(Fmt.watts) ?? "—", .orange)
@@ -268,7 +270,7 @@ private struct TemperatureCard: View {
     let range: Int
 
     var body: some View {
-        Card(title: "温度") {
+        Card(title: "温度", symbol: "thermometer.medium", tint: .red) {
             if model.sensors.isEmpty {
                 Text("读不到温度传感器。温度来自机器内部的传感器，由 App 直接读取，不需要守护进程。")
                     .font(.caption)
@@ -392,18 +394,12 @@ private struct StressCard: View {
     @AppStorage("pb.stress.seconds") private var stressSeconds = 300.0
 
     var body: some View {
-        Card(title: "烤机") {
+        Card(title: "烤机", symbol: "flame", tint: .orange) {
             HStack(spacing: 12) {
-                Picker("时长", selection: $stressSeconds) {
-                    Text("1 分钟").tag(60.0)
-                    Text("5 分钟").tag(300.0)
-                    Text("15 分钟").tag(900.0)
-                    Text("30 分钟").tag(1800.0)
-                    Text("一直跑").tag(0.0)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 400)
-                .disabled(model.stressRunning)
+                SegmentedTabs(options: [60.0, 300.0, 900.0, 1800.0, 0.0],
+                              title: { $0 == 0 ? "一直跑" : Fmt.duration($0) },
+                              selection: $stressSeconds, enabled: !model.stressRunning)
+                    .frame(width: 400)
                 Spacer()
                 if model.stressRunning {
                     Button("停止") { model.stopStress() }
@@ -432,6 +428,7 @@ private struct StressCard: View {
                 } else {
                     ProgressView()
                 }
+                PulseDot(color: .red)
                 Text("已运行 \(Fmt.clock(model.stressElapsed))" + (model.stressDuration.map { " / \(Fmt.clock($0))" } ?? ""))
                     .font(.callout)
                     .monospacedDigit()
@@ -472,12 +469,7 @@ private struct StressCard: View {
     private func statTile(_ title: String, _ value: String, peak: String, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.caption).foregroundColor(.secondary)
-            Text(value)
-                .font(.system(size: 22, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .foregroundColor(color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+            ValueText(text: value, color: color, font: .system(size: 22, weight: .semibold, design: .rounded))
             Text("峰值 " + peak)
                 .font(.caption2)
                 .monospacedDigit()
@@ -496,7 +488,7 @@ private struct MemoryCard: View {
     let range: Int
 
     var body: some View {
-        Card(title: "内存") {
+        Card(title: "内存", symbol: "memorychip", tint: .blue) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(Fmt.bytes(model.mem.used))
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
@@ -608,7 +600,7 @@ private struct NetworkCard: View {
     let range: Int
 
     var body: some View {
-        Card(title: "网络") {
+        Card(title: "网络", symbol: "network", tint: .teal) {
             HStack(spacing: 8) {
                 tile("↓ 下载速率", Fmt.rate(model.netIn), .teal)
                 tile("↑ 上传速率", Fmt.rate(model.netOut), .purple)
@@ -668,8 +660,11 @@ private struct SettingsCard: View {
     @ObservedObject var settings: SettingsStore
 
     var body: some View {
-        Card(title: "设置") {
-            MetricSwitches(settings: settings, title: "菜单栏显示", binding: MetricBinding.status)
+        Card(title: "设置", symbol: "gearshape", tint: .gray) {
+            MetricSwitches(settings: settings, title: "菜单栏显示",
+                           extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
+                           extraTitle: "功率小曲线",
+                           binding: MetricBinding.status)
             MetricSwitches(settings: settings, title: "悬浮窗显示",
                            extra: Binding(get: { Settings.hudChart }, set: { Settings.hudChart = $0 }),
                            binding: MetricBinding.hud)
@@ -695,10 +690,50 @@ private struct SettingsCard: View {
 
 // MARK: - 守护进程未安装时的提示
 
-/// 提示条的状态（用 ObservableObject 而不是 @State：直接用 swiftc 编译时没有 @State 宏的插件）
+/// 提示条的状态（用 ObservableObject 而不是 @State：直接用 swiftc 编译时没有 @State 宏的插件）。
+/// 由 DashboardView 持有，模型每秒刷新时这里的状态不会丢
 final class InstallState: ObservableObject {
     @Published var installing = false
     @Published var message = "安装需要管理员密码，只执行一次：把采集脚本放进 /usr/local/lib/powerbar，并注册为开机自启的系统服务。"
+    /// 没有数据时查出来的原因（一句话）和完整报告
+    @Published var diagnosis: String?
+    @Published var report: DaemonDoctor.Report?
+    @Published var copied = false
+    private var diagnosing = false
+
+    /// 没有数据时查一遍原因。数据出来了就不用查；已经有结论时只有 force 才重查（比如刚重装过）
+    func diagnose(model: MonitorModel, force: Bool = false) {
+        guard !diagnosing else { return }
+        if model.powerFresh {
+            diagnosis = nil
+            report = nil
+            return
+        }
+        guard force, !model.powerFresh else { return }
+        diagnosing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let report = DaemonDoctor.run()
+            DispatchQueue.main.async {
+                self.diagnosing = false
+                // 查的这一两秒里数据出来了就不要再显示旧结论
+                guard !model.powerFresh else {
+                    self.diagnosis = nil
+                    self.report = nil
+                    return
+                }
+                self.diagnosis = report.summary
+                self.report = report
+            }
+        }
+    }
+
+    func copyReport() {
+        guard let report else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(report.summary + "\n\n" + report.text, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.copied = false }
+    }
 }
 
 private struct DaemonBanner: View {
@@ -706,36 +741,61 @@ private struct DaemonBanner: View {
     @ObservedObject var state: InstallState
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: state.diagnosis == nil ? "exclamationmark.triangle.fill" : "stethoscope")
                 .font(.title2)
                 .foregroundColor(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("功率守护进程未运行，功率和频率显示为 —").font(.callout)
-                Text(state.message).font(.caption).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("功率守护进程没有在出数据，功率和频率显示为 —").font(.callout)
+                // 查到了原因就显示原因；还没查过时显示安装说明或上一次安装的结果
+                Text(state.diagnosis ?? state.message)
+                    .font(.caption)
+                if state.report != nil {
+                    Text(state.report?.brief ?? "")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(8)
+                }
             }
             Spacer()
             if state.installing {
                 ProgressView().controlSize(.small)
             } else {
-                Button("安装守护进程") { install() }
+                if state.report != nil {
+                    Button(state.copied ? "已拷贝" : "拷贝诊断信息") { state.copyReport() }
+                        .controlSize(.small)
+                        .help("把完整的诊断报告拷到剪贴板，方便发出来")
+                }
+                Button(state.diagnosis == nil ? "安装守护进程" : "重新安装守护进程") { install() }
             }
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.12)))
+        .onAppear { state.diagnose(model: model, force: true) }
+        .onChange(of: model.powerFresh) { _ in state.diagnose(model: model, force: true) }
     }
 
     private func install() {
         state.installing = true
+        state.diagnosis = nil
+        state.report = nil
         DaemonInstaller.install { result in
             state.installing = false
             switch result {
             case .success:
                 model.tick()
+                state.message = "守护进程已经装上并启动，正在等它出数据…"
+                // 正常两三秒就有数据；等了还没有就查原因
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak model] in
+                    guard let model else { return }
+                    if !model.powerFresh { state.diagnose(model: model, force: true) }
+                }
             case .cancelled:
                 state.message = "已取消，没有做任何改动。"
             case .failure(let text):
                 state.message = "安装失败：\(text)"
+                state.diagnose(model: model, force: true)
             }
         }
     }
