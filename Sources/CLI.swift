@@ -35,6 +35,21 @@ enum CLI {
             print("temp gpu=\(average(.gpu)) max=\(top(.gpu))  memory=\(average(.memory)) max=\(top(.memory))  ssd=\(top(.ssd))  sensors=\(sensors.sensors.count)")
         }
         print("fans \(sensors.fans.map(String.init).joined(separator: " / ")) rpm  systemPower \(sensors.systemPower.map { String(format: "%.2f W", $0) } ?? "-")")
+        if let batt = sensors.battery {
+            let input = batt.inputPower.map { String(format: "%.2f W", $0) } ?? "-"
+            let inputVI: String = {
+                if let v = batt.inputVoltage, let i = batt.inputCurrent {
+                    return String(format: " (%.2fV * %.3fA)", v, i)
+                }
+                return ""
+            }()
+            let battP = batt.batteryPower.map(Fmt.signedWatts) ?? "-"
+            let adapter = batt.adapterWatts.map { "\($0)W" } ?? (batt.isExternalConnected ? "外接电源" : "未插电")
+            let cycles = batt.cycleCount.map { " cycles=\($0)" } ?? ""
+            let health = batt.healthPercent.map { String(format: " health=%.1f%%", $0) } ?? ""
+            let temp = batt.batteryTemp.map { String(format: " temp=%.1f°C", $0) } ?? ""
+            print("battery \(batt.percentage)% [\(batt.stateText)] input=\(input)\(inputVI) battPower=\(battP) adapter=\(adapter)\(cycles)\(health)\(temp)")
+        }
 
         let before = NetworkReader.snapshot()
         Thread.sleep(forTimeInterval: seconds)
@@ -120,19 +135,20 @@ enum CLI {
         }
     }
 
-    /// 列出 SMC 里所有温度键、风扇转速和整机功率的当前值（查一台机器上有哪些传感器时用）
+    /// 列出 SMC 里所有温度键、风扇转速、整机和充电直流输入功率的当前值（查一台机器上有哪些传感器时用）
     static func dumpSMC() {
         guard let smc = SMCReader() else {
             print("打不开 AppleSMC")
             exit(1)
         }
-        let keys = smc.allKeys().filter { $0.hasPrefix("T") || $0.hasPrefix("F") || $0 == "PSTR" }
+        let powerKeys: Set<String> = ["PSTR", "PDTR", "VD0R", "ID0R"]
+        let keys = smc.allKeys().filter { $0.hasPrefix("T") || $0.hasPrefix("F") || powerKeys.contains($0) }
         for key in keys {
-            if let value = smc.value(key) {
+            if let value = smc.value(key, allowZero: powerKeys.contains(key)) {
                 print("\(key)\t\(String(format: value == value.rounded() ? "%.0f" : "%.3f", value))")
             }
         }
-        print("（共 \(keys.count) 个键，上面是能读出非零值的）")
+        print("（共 \(keys.count) 个键，上面是能读出值的）")
         exit(0)
     }
 

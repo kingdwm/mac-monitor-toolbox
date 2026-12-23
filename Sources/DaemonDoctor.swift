@@ -90,7 +90,7 @@ enum DaemonDoctor {
             .split(separator: "\n").map(String.init)
             .filter { $0.contains("powerbar-powerd") || $0.contains("/usr/bin/powermetrics") }
         let daemonRunning = processes.contains { $0.contains("powerbar-powerd") }
-        let powermetricsRunning = processes.contains { $0.contains("powermetrics") }
+        let powermetricsRunning = processes.contains { $0.contains("/usr/bin/powermetrics") }
         check("进程：守护进程\(daemonRunning ? "在运行" : "不在运行")，powermetrics\(powermetricsRunning ? "在运行" : "不在运行")")
         for process in processes {
             line("  \(process.trimmed)")
@@ -164,6 +164,18 @@ enum DaemonDoctor {
         }
         if (defaults.persistentDomain(forName: "NSGlobalDomain")?["_HIHideMenuBar"] as? Bool) == true {
             line("  系统开着\"自动隐藏菜单栏\"：鼠标移到屏幕顶边菜单栏才出来")
+        }
+
+        // 笔记本电池与充电功率（无需守护进程，供排查）
+        let batteryReader = BatteryReader()
+        if batteryReader.hasBattery {
+            let smc = SMCReader()
+            if let batt = batteryReader.read(smc: smc) {
+                let input = batt.inputPower.map { String(format: "%.2f W", $0) } ?? "-"
+                let battP = batt.batteryPower.map(Fmt.signedWatts) ?? "-"
+                let adapter = batt.adapterWatts.map { "\($0) W" } ?? (batt.isExternalConnected ? "外接电源" : "未插电")
+                line("电池与充电：\(batt.percentage)%（\(batt.stateText)），电源输入 \(input)，电池功率 \(battP)，适配器 \(adapter)")
+            }
         }
 
         // 结论

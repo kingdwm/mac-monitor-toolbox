@@ -2,11 +2,11 @@
 # PowerBar 功率采集守护进程，由 launchd 以 root 运行（com.damowangking.powerbar.powerd）。
 # 持续运行 powermetrics，把每次采样的功率、核心簇和每个核心的频率写成 JSON，供菜单栏 App 读取。
 #
-# 输出目录里有三样东西：
+# 输出目录里有几样东西：
 #   power.json      最新的一次采样，App 读它
 #   daemon.status   守护进程自己的运行情况（用的哪一档采样器、重启过几次、写出了多少个采样），排查"没有数据"先看它
 #   powerd.err      错误日志：launchd 把本脚本和 powermetrics 的错误输出都写到这里
-#   powermetrics-sample.txt  最近一个采样的原始输出，排查"输出格式对不上"时看它
+#   powermetrics-sample.txt  采样原始输出（首次采样、解析失败或每隔 5 分钟更新一次），排查"输出格式对不上"时看它
 #
 # 调试时可以用环境变量换掉输出目录和 powermetrics 的路径，不用 root 也能把流程跑一遍。
 OUT_DIR=${POWERBARD_OUT_DIR:-/usr/local/var/powerbar}
@@ -17,7 +17,7 @@ TMP_FILE=$OUT_DIR/power.json.tmp
 STATUS_FILE=$OUT_DIR/daemon.status
 COUNT_FILE=$OUT_DIR/sample.count
 LEVEL_FILE=$OUT_DIR/sampler.level
-# 最近一个采样的原始输出（最多 200 行）
+# 采样原始输出（最多 200 行，按需落盘，避免每秒重复写盘和 fork mv）
 RAW_FILE=$OUT_DIR/powermetrics-sample.txt
 RAW_TMP=$OUT_DIR/powermetrics-sample.tmp
 
@@ -89,7 +89,7 @@ write_status "$(sampler_name "$level")" 0 "$(sample_count)" starting
                 rm -f "$PURGE_REQUEST"
             fi
         fi
-        sleep 0.5
+        sleep 1
     done
 ) &
 
@@ -109,15 +109,40 @@ while true; do
     "$@" |
         /usr/bin/awk -v tmp="$TMP_FILE" -v out="$OUT_FILE" -v count="$COUNT_FILE" -v start="$before" \
             -v raw_tmp="$RAW_TMP" -v raw="$RAW_FILE" '
+            function shquote(s) {
+                gsub(/\047/, "\047\\\047\047", s)
+                return "\047" s "\047"
+            }
+            function write_count() {
+                print samples > count
+                close(count)
+            }
+            function flush_raw() {
+                if (kept > 0) {
+                    close(raw_tmp)
+                    system("/bin/mv -f " q_raw_tmp " " q_raw)
+                    kept = 0
+                }
+            }
             function flush() {
-                if (!have) return
+                if (!have) {
+                    # 采样未解析出功率时保留原始样本供 --doctor 诊断
+                    flush_raw()
+                    return
+                }
                 samples++
+                run_samples++
                 # 先写临时文件再 mv，避免 App 读到半截内容
                 printf "{\"cpu_mw\":%d,\"gpu_mw\":%d,\"ane_mw\":%d,\"combined_mw\":%d,\"thermal\":\"%s\",\"gpu_mhz\":%d,\"gpu_active\":%.2f,\"clusters\":[%s],\"cores\":[%s]}\n", cpu, gpu, ane, comb, thermal, gpu_mhz, gpu_active, clusters, cores > tmp
                 close(tmp)
-                system("/bin/mv -f " tmp " " out)
-                print samples > count
-                close(count)
+                system("/bin/mv -f " q_tmp " " q_out)
+                # 仅前 3 次和每 60 次写 sample.count（退出时在 END 里补写），省掉 98% 的磁盘写与元数据更新
+                if (run_samples <= 3 || run_samples % 60 == 0) {
+                    write_count()
+                }
+                if (capturing_raw) {
+                    flush_raw()
+                }
             }
             function reset() {
                 have = 0
@@ -128,16 +153,21 @@ while true; do
                 cores = ""
                 current_cluster = ""
                 thermal = "unknown"
+                # 仅首轮或每隔 300 秒留一份原始输出供 --doctor 排查，避免每秒写 4KB 并 fork 一次 mv
+                capturing_raw = (run_samples == 0 || run_samples % 300 == 0)
+                kept = 0
             }
             # 等一个采样的全部行读完（下一个采样开始）再落盘，这样不依赖各段的先后顺序
             /^\*\*\* Sampled/ {
-            flush(); reset()
-            # 上一个采样的原始输出留一份，排查"输出格式对不上"时看它。
-            # 先 close 再 mv：awk 一直开着这个文件，不关的话 mv 之后它还往已经改了名的那个文件里写，下次 mv 就找不到源文件了
-            if (kept) { close(raw_tmp); system("/bin/mv -f " raw_tmp " " raw); kept = 0 }
-        }
-        # 每个采样最多留 200 行原始输出
-        { if (kept < 200) { print > raw_tmp; kept++ } }
+                flush()
+                reset()
+            }
+            {
+                if (capturing_raw && kept < 200) {
+                    print > raw_tmp
+                    kept++
+                }
+            }
             # 核心簇："P0-Cluster HW active frequency: 1680 MHz"；它后面跟着属于这个簇的各个核心
             /-Cluster HW active frequency:/ {
                 name = $1
@@ -151,7 +181,7 @@ while true; do
                 value = $5
                 sub(/%/, "", value)
                 separator = clusters == "" ? "" : ","
-                clusters = clusters separator "{\"name\":\"" name "\",\"mhz\":" cluster_mhz[name] ",\"active\":" (value + 0) "}"
+                clusters = clusters separator "{\"name\":\"" name "\",\"mhz\":" (cluster_mhz[name] + 0) ",\"active\":" (value + 0) "}"
             }
             # 每个核心："CPU 0 frequency: 1847 MHz" / "CPU 0 active residency:   3.23% (...)"
             /^CPU [0-9]+ frequency:/ {
@@ -162,7 +192,7 @@ while true; do
                 value = $5
                 sub(/%/, "", value)
                 separator = cores == "" ? "" : ","
-                cores = cores separator "{\"index\":" $2 ",\"cluster\":\"" core_cluster[$2] "\",\"mhz\":" core_mhz[$2] ",\"active\":" (value + 0) "}"
+                cores = cores separator "{\"index\":" ($2 + 0) ",\"cluster\":\"" core_cluster[$2] "\",\"mhz\":" (core_mhz[$2] + 0) ",\"active\":" (value + 0) "}"
             }
             /^GPU HW active frequency:/  { gpu_mhz = $5 + 0 }
             /^GPU HW active residency:/  { gpu_active = $5 + 0 }
@@ -171,7 +201,19 @@ while true; do
             /^ANE Power:/                { ane = $3 + 0 }
             /^Combined Power/            { comb = $(NF - 1) + 0 }
             /Current pressure level:/    { thermal = $NF; gsub(/[^A-Za-z]/, "", thermal) }
-            BEGIN { reset(); samples = start + 0 }
+            BEGIN {
+                q_tmp = shquote(tmp)
+                q_out = shquote(out)
+                q_raw_tmp = shquote(raw_tmp)
+                q_raw = shquote(raw)
+                samples = start + 0
+                run_samples = 0
+                reset()
+            }
+            END {
+                flush()
+                if (run_samples > 0) write_count()
+            }
         ' &
     wait $!
 

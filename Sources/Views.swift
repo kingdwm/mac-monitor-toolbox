@@ -5,7 +5,7 @@ import SwiftUI
 
 /// 可以在菜单栏/悬浮窗里显示的指标，每一项在每个位置都能单独开关。
 enum Metric: String, CaseIterable, Identifiable {
-    case cpuPower, gpuPower, cpuFreq, gpuFreq, cpuTemp, gpuTemp, ssdTemp, systemPower, memory, network
+    case cpuPower, gpuPower, cpuFreq, gpuFreq, cpuTemp, gpuTemp, ssdTemp, systemPower, chargePower, memory, network
 
     var id: String { rawValue }
     var statusKey: String { "pb.status.\(rawValue)" }
@@ -21,6 +21,7 @@ enum Metric: String, CaseIterable, Identifiable {
         case .gpuTemp: return "GPU 温度"
         case .ssdTemp: return "硬盘温度"
         case .systemPower: return "整机功率"
+        case .chargePower: return "充电功率"
         case .memory: return "内存"
         case .network: return "网络"
         }
@@ -37,10 +38,11 @@ enum Metric: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 整机功率、硬盘温度这类读数不是每台机器都有；没有的时候菜单栏和悬浮窗里就不列出这一项
+    /// 整机功率、充电功率、硬盘温度这类读数不是每台机器都有；没有的时候菜单栏和悬浮窗里就不列出这一项
     func isAvailable(in model: MonitorModel) -> Bool {
         switch self {
         case .systemPower: return model.systemPower != nil
+        case .chargePower: return model.hasBattery
         case .ssdTemp: return model.ssdTemp != nil
         default: return true
         }
@@ -52,17 +54,19 @@ enum Metric: String, CaseIterable, Identifiable {
         case .gpuPower, .gpuFreq: return .green
         case .cpuTemp, .gpuTemp, .ssdTemp: return .primary
         case .systemPower: return .purple
+        case .chargePower: return .teal
         case .memory: return .blue
         case .network: return .primary
         }
     }
 
-    /// 温度项按冷热变色，其他项用固定颜色
+    /// 温度项按冷热变色，充电项按充/放状态变色，其他项用固定颜色
     func displayColor(_ model: MonitorModel) -> Color {
         switch self {
         case .cpuTemp: return model.cpuTemp.map(heatColor) ?? color
         case .gpuTemp: return model.gpuTemp.map(heatColor) ?? color
         case .ssdTemp: return model.ssdTemp.map(heatColor) ?? color
+        case .chargePower: return model.battery.map(chargeColor) ?? color
         default: return color
         }
     }
@@ -77,11 +81,33 @@ enum Metric: String, CaseIterable, Identifiable {
         case .cpuTemp: return model.cpuTemp.map(Fmt.temp) ?? "—"
         case .gpuTemp: return model.gpuTemp.map(Fmt.temp) ?? "—"
         case .ssdTemp: return model.ssdTemp.map(Fmt.temp) ?? "—"
-        case .systemPower: return model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—"
+        case .systemPower: return model.systemPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—"
+        case .chargePower:
+            guard let batt = model.battery else { return "—" }
+            let wattsText: String
+            if batt.isExternalConnected {
+                wattsText = batt.inputPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—"
+            } else {
+                wattsText = batt.batteryPower.map(Fmt.signedWatts) ?? "—"
+            }
+            return "\(wattsText) · \(batt.percentage)%"
         case .memory: return "\(Fmt.bytes(model.mem.used)) / \(Fmt.bytes(model.mem.total))"
         case .network: return "↓ \(Fmt.rate(model.netIn))  ↑ \(Fmt.rate(model.netOut))"
         }
     }
+}
+
+func chargeColor(_ batt: BatteryInfo) -> Color {
+    if batt.isCharging { return .green }
+    if batt.isExternalConnected { return .teal }
+    return batt.percentage <= 15 ? .red : .orange
+}
+
+func batteryPowerColor(_ watts: Double?) -> Color {
+    guard let watts else { return .primary }
+    if watts > 0.05 { return .green }
+    if watts < -0.05 { return .orange }
+    return .secondary
 }
 
 func heatColor(_ celsius: Double) -> Color {
@@ -97,11 +123,12 @@ func heatBarColor(_ celsius: Double) -> Color {
     Fmt.heat(celsius) == .normal ? .blue : heatColor(celsius)
 }
 
-/// 核心簇的颜色
+/// 核心簇的颜色（区分能效核 E、性能核 P0/P1 与超大核 S）
 func clusterColor(_ name: String) -> Color {
     switch name {
-    case "P0": return .orange
-    case "P1": return .teal
+    case "E", "E0", "E1": return .teal
+    case "P", "P0": return .orange
+    case "P1": return .blue
     default: return .pink
     }
 }
@@ -124,6 +151,12 @@ final class SettingsStore: ObservableObject {
     init() {
         observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.objectWillChange.send()
+        }
+    }
+
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 }
@@ -323,21 +356,23 @@ struct SegmentedTabs<Option: Hashable>: View {
     let title: (Option) -> String
     @Binding var selection: Option
     var enabled = true
+    @ObservedObject private var theme = ThemeStore.shared
 
     var body: some View {
+        let accent = theme.accentColor
         GeometryReader { geometry in
             let width = geometry.size.width / CGFloat(max(1, options.count))
             let index = options.firstIndex(of: selection) ?? 0
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.06))
+                Capsule().fill(Color.primary.opacity(0.08))
                 GeometryReader { _ in
                     Capsule()
-                        .fill(Color.accentColor.opacity(0.16))
-                        .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.25)))
+                        .fill(accent.opacity(0.2))
+                        .overlay(Capsule().strokeBorder(accent.opacity(0.32)))
                 }
                 .frame(width: width)
                 .offset(x: width * CGFloat(index))
-                .animation(Motion.ui, value: selection)
+                .animation(theme.shouldAnimate ? .spring(response: 0.26, dampingFraction: 0.84) : nil, value: selection)
                 HStack(spacing: 0) {
                     ForEach(options.indices, id: \.self) { position in
                         Button { selection = options[position] } label: {
@@ -364,13 +399,14 @@ struct SegmentedTabs<Option: Hashable>: View {
 /// 一组指标开关，每行三个；extra 是附加在最后的一项（悬浮窗的"功率曲线"、菜单栏的"功率小曲线"）
 struct MetricSwitches: View {
     @ObservedObject var settings: SettingsStore
+    var metrics: [Metric] = Metric.allCases
     var title: String? = nil
     var extra: Binding<Bool>? = nil
     var extraTitle = "功率曲线"
     let binding: (Metric) -> Binding<Bool>
 
     var body: some View {
-        let items: [(String, Binding<Bool>)] = Metric.allCases.map { ($0.title, binding($0)) } + (extra.map { [(extraTitle, $0)] } ?? [])
+        let items: [(String, Binding<Bool>)] = metrics.map { ($0.title, binding($0)) } + (extra.map { [(extraTitle, $0)] } ?? [])
         let rows = stride(from: 0, to: items.count, by: 3).map { start in Array(items[start..<min(start + 3, items.count)]) }
         VStack(alignment: .leading, spacing: 4) {
             if let title {
@@ -482,19 +518,39 @@ final class PanelState: ObservableObject {
 // MARK: - 菜单栏下拉面板
 
 struct PopoverView: View {
-    @ObservedObject var model: MonitorModel
+    // 面板根视图不直接订阅 model：切到"显示设置"页时不会每秒重绘设置表单，降低 CPU 占用
+    let model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var state: PanelState
     @ObservedObject var updater: Updater
+    @ObservedObject var theme: ThemeStore
     /// 菜单栏放不下、自动精简了的时候，"显示设置"页顶上有一句提示
     @ObservedObject var statusLayout = StatusBarController.LayoutState.shared
     let onOpenDashboard: () -> Void
 
+    private var configurableMetrics: [Metric] {
+        Metric.allCases.filter { $0 != .chargePower || model.hasBattery }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            header
-            SegmentedTabs(options: PanelTab.allCases, title: \.title,
-                          selection: Binding(get: { state.tab }, set: { state.select($0) }))
+        let hasWallpaper = theme.hasWallpaper(on: .popover)
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                header
+                SegmentedTabs(options: PanelTab.allCases, title: \.title,
+                              selection: Binding(get: { state.tab }, set: { state.select($0) }))
+            }
+            .padding(hasWallpaper ? 9 : 0)
+            .background {
+                if hasWallpaper {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.regularMaterial)
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(theme.cardOpacity * 0.55)))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14)))
+                }
+            }
             // 有新版本、正在更新时多出一行；它出现、消失时面板要重新量高度
             UpdateNotice(updater: updater)
                 .onChange(of: updater.phase) { _ in state.onLayoutChange?() }
@@ -511,53 +567,47 @@ struct PopoverView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(11)
         .frame(width: 380)
+        .background(WallpaperBackdrop(theme: theme, surface: .popover))
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: "bolt.horizontal.fill")
+            Image(systemName: theme.statusIcon.symbolName)
                 .font(.title3.weight(.semibold))
-                .foregroundColor(.orange)
+                .foregroundColor(theme.accentPreset == .system ? .orange : theme.accentColor)
             Text("PowerBar").font(.headline)
             Spacer()
-            if model.stressRunning {
-                StatusPill(text: "烤机 \(Fmt.clock(model.stressElapsed))", color: .red, active: state.shown)
-            } else if model.powerFresh {
-                StatusPill(text: "实时", color: .green, active: state.shown)
-            } else {
-                StatusPill(text: "守护进程未运行", color: .orange, active: false)
-            }
+            PopoverHeaderStatus(model: model, shown: state.shown)
         }
     }
 
     private var monitor: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             entry(0) {
                 PanelCard(icon: "bolt.fill", tint: .orange, title: "功率与频率") {
                     PowerSection(model: model)
                 }
             }
-            entry(1) {
+            if model.hasBattery {
+                entry(1) {
+                    BatteryPopoverCard(model: model)
+                }
+            }
+            entry(model.hasBattery ? 2 : 1) {
                 PanelCard(icon: "thermometer.medium", tint: .red, title: "温度") {
                     TemperatureSection(model: model)
                 }
             }
-            entry(2) {
+            entry(model.hasBattery ? 3 : 2) {
                 PanelCard(icon: "memorychip", tint: .blue, title: "内存") {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        ValueText(text: Fmt.bytes(model.mem.used), color: .blue, font: .callout.weight(.semibold), expands: false)
-                        Text("\(Int((model.mem.usedFraction * 100).rounded()))%")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                    }
+                    MemoryHeaderBadge(model: model)
                 } content: {
                     MemorySection(model: model)
                 }
             }
-            entry(3) {
+            entry(model.hasBattery ? 4 : 3) {
                 PanelCard(icon: "network", tint: .teal, title: "网络") {
                     NetworkSection(model: model)
                 }
@@ -567,18 +617,23 @@ struct PopoverView: View {
     }
 
     private var settingsPane: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let note = statusLayout.note {
                 StatusFitNote(note: note)
             }
+            PanelCard(icon: "paintbrush.fill", tint: theme.accentColor, title: "壁纸与外观 DIY") {
+                PopoverQuickDIYSection(theme: theme, hasBattery: model.hasBattery)
+            }
             PanelCard(icon: "menubar.rectangle", tint: .purple, title: "菜单栏显示") {
                 MetricSwitches(settings: settings,
+                               metrics: configurableMetrics,
                                extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
                                extraTitle: "功率小曲线",
                                binding: MetricBinding.status)
             }
             PanelCard(icon: "rectangle.on.rectangle", tint: .indigo, title: "悬浮窗显示") {
                 MetricSwitches(settings: settings,
+                               metrics: configurableMetrics,
                                extra: Binding(get: { Settings.hudChart }, set: { Settings.hudChart = $0 }),
                                binding: MetricBinding.hud)
             }
@@ -602,7 +657,7 @@ struct PopoverView: View {
                             .buttonStyle(SoftButtonStyle())
                             .disabled(updater.isChecking || updater.isBusy)
                     }
-                    Text("菜单栏全部关闭时只保留一个小图标。功率小曲线显示菜单栏里功率读数的变化，烤机时图标外圈是进度环。\n已用内存 = App 内存 + 联动 + 已压缩（活动监视器口径）。\n功率和频率来自 powermetrics 守护进程，是芯片的估算值；温度和整机功率来自机器内部的传感器。")
+                    Text("更多壁纸模糊度、自定义状态栏图标/前缀与卡片定制，请在主窗口“设置”中调整。\n已用内存 = App 内存 + 联动 + 已压缩（活动监视器同源口径）。")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -614,28 +669,186 @@ struct PopoverView: View {
 
     /// 出场动画：面板刚打开时卡片依次浮出来
     private func entry<Content: View>(_ index: Int, @ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .opacity(state.appeared ? 1 : 0)
-            .offset(y: state.appeared ? 0 : 10)
-            .animation(.easeOut(duration: 0.3).delay(Double(index) * 0.045), value: state.appeared)
+        let animate = theme.shouldAnimate
+        return content()
+            .opacity(!animate || state.appeared ? 1 : 0)
+            .offset(y: !animate || state.appeared ? 0 : 10)
+            .animation(animate ? .easeOut(duration: 0.28).delay(Double(index) * 0.04) : nil, value: state.appeared)
     }
 
     private var actionBar: some View {
-        HStack(spacing: 8) {
+        let hasWallpaper = theme.hasWallpaper(on: .popover)
+        return HStack(spacing: 8) {
             Button("主窗口", action: onOpenDashboard)
-                .buttonStyle(SoftButtonStyle())
+                .buttonStyle(SoftButtonStyle(tint: hasWallpaper ? .primary : nil))
                 .help("打开完整的仪表板窗口")
             Button("活动监视器") {
                 NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
             }
             .buttonStyle(SoftButtonStyle())
             Spacer(minLength: 4)
-            StressButton(model: model, active: state.shown)
-                .buttonStyle(SoftButtonStyle(tint: model.stressRunning ? .red : .orange))
+            PopoverStressAction(model: model, active: state.shown)
             Button("退出") { NSApp.terminate(nil) }
                 .buttonStyle(SoftButtonStyle())
                 .help("退出 PowerBar")
         }
+        .padding(hasWallpaper ? 7 : 0)
+        .background {
+            if hasWallpaper {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(.regularMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(theme.cardOpacity * 0.55)))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14)))
+            }
+        }
+    }
+}
+
+private struct PopoverHeaderStatus: View {
+    @ObservedObject var model: MonitorModel
+    let shown: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if model.isPowerSavingActive {
+                StatusPill(text: "省电 \(Int(model.effectiveRefreshInterval))s", color: .teal, active: false)
+            }
+            if model.stressRunning {
+                StatusPill(text: "烤机 \(Fmt.clock(model.stressElapsed))", color: .red, active: shown)
+            } else if model.powerFresh {
+                StatusPill(text: "实时", color: .green, active: shown)
+            } else {
+                StatusPill(text: "守护进程未运行", color: .orange, active: false)
+            }
+        }
+    }
+}
+
+private struct PopoverStressAction: View {
+    @ObservedObject var model: MonitorModel
+    let active: Bool
+
+    var body: some View {
+        StressButton(model: model, active: active)
+            .buttonStyle(SoftButtonStyle(tint: model.stressRunning ? .red : .orange))
+    }
+}
+
+private struct MemoryHeaderBadge: View {
+    @ObservedObject var model: MonitorModel
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            ValueText(text: Fmt.bytes(model.mem.used), color: .blue, font: .callout.weight(.semibold), expands: false)
+            Text("\(Int((model.mem.usedFraction * 100).rounded()))%")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+        }
+    }
+}
+
+/// 面板里的"充电与电池"卡片（仅 Mac 笔记本显示）
+private struct BatteryPopoverCard: View {
+    @ObservedObject var model: MonitorModel
+
+    var body: some View {
+        let batt = model.battery
+        let tint = batt.map(chargeColor) ?? .teal
+        let symbol = (batt?.isExternalConnected == true) ? "bolt.batteryblock.fill" : "battery.75"
+        PanelCard(icon: symbol, tint: tint, title: "充电与电池") {
+            if let batt {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(batt.stateText)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                    ValueText(text: "\(batt.percentage)%", color: tint, font: .callout.weight(.semibold), expands: false)
+                }
+            }
+        } content: {
+            if let batt {
+                VStack(alignment: .leading, spacing: 6) {
+                    ChargingFlowBar(fraction: Double(batt.percentage) / 100.0,
+                                    tint: tint,
+                                    isCharging: batt.isCharging,
+                                    height: 5,
+                                    animated: ThemeStore.shared.shouldAnimate)
+
+                    PanelGrid(columns: 3) {
+                        PanelTile(
+                            label: "电源输入",
+                            text: batt.isExternalConnected
+                                ? (batt.inputPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—")
+                                : "未插电",
+                            color: batt.isExternalConnected ? tint : .secondary,
+                            font: panelCompactFont
+                        )
+                        PanelTile(
+                            label: "电池功率",
+                            text: batt.batteryPower.map(Fmt.signedWatts) ?? "—",
+                            color: batteryPowerColor(batt.batteryPower),
+                            font: panelCompactFont
+                        )
+                        PanelTile(
+                            label: batt.isExternalConnected ? "实时电参" : "电池电参",
+                            text: electricalText(batt),
+                            color: .primary,
+                            font: panelCompactFont
+                        )
+                    }
+
+                    let details = detailItems(batt)
+                    if !details.isEmpty {
+                        Text(details.joined(separator: " · "))
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+            } else {
+                Text("正在读取电池与充电信息…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func electricalText(_ batt: BatteryInfo) -> String {
+        if batt.isExternalConnected, let v = batt.inputVoltage, let i = batt.inputCurrent {
+            return String(format: "%.1fV · %.2fA", v, i)
+        }
+        if let v = batt.batteryVoltage, let i = batt.batteryCurrent {
+            return String(format: "%.1fV · %.2fA", v, i)
+        }
+        return "—"
+    }
+
+    private func detailItems(_ batt: BatteryInfo) -> [String] {
+        var items: [String] = []
+        if let w = batt.adapterWatts {
+            if let av = batt.adapterVoltage, let ai = batt.adapterCurrent {
+                items.append(String(format: "适配器 %dW (%.0fV·%.1fA)", w, av, ai))
+            } else {
+                items.append("适配器 \(w)W")
+            }
+        }
+        if let mins = batt.timeRemainingMinutes {
+            items.append((batt.isCharging ? "约 " : "可用 ") + Fmt.minutes(mins) + (batt.isCharging ? "充满" : ""))
+        }
+        if let cycles = batt.cycleCount {
+            items.append("循环 \(cycles) 次")
+        }
+        if let health = batt.healthPercent {
+            items.append(String(format: "健康 %.0f%%", health))
+        }
+        if let temp = batt.batteryTemp {
+            items.append("电池 \(Fmt.temp(temp))")
+        }
+        return items
     }
 }
 
@@ -711,7 +924,7 @@ private struct PanelCard<Content: View, Trailing: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
                     .font(.caption.weight(.semibold))
@@ -723,10 +936,9 @@ private struct PanelCard<Content: View, Trailing: View>: View {
             }
             content()
         }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.045)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
+        .glassCard(theme: .shared, surface: .popover, tint: tint, cornerRadius: 12)
     }
 }
 
@@ -778,11 +990,13 @@ private struct TempTile: View {
                 .lineLimit(1)
             ValueText(text: celsius.map(Fmt.temp) ?? "—", color: celsius.map(heatColor) ?? .primary, font: panelValueFont)
             GeometryReader { geometry in
+                let ratio = min(1, max(0, (celsius ?? 0) / 110))
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.08))
                     Capsule()
                         .fill(celsius.map(heatBarColor) ?? Color.secondary.opacity(0.3))
-                        .frame(width: max(3, geometry.size.width * CGFloat(min(1, (celsius ?? 0) / 110))))
+                        .frame(width: max(3, geometry.size.width * CGFloat(ratio)))
+                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: ratio)
                 }
             }
             .frame(height: 3)
@@ -818,8 +1032,8 @@ private extension View {
     /// 面板里小格子的内边距、底色和圆角
     func panelTileChrome(fill: Color = Color.primary.opacity(0.04)) -> some View {
         self
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(fill))
     }
@@ -844,9 +1058,17 @@ struct TemperatureSection: View {
                     PanelTile(label: "风扇", text: model.fans.max().map { "\($0) RPM" } ?? "—", color: .primary)
                         .help(model.fans.isEmpty ? "读不到风扇转速" : "风扇转速：" + model.fans.map(String.init).joined(separator: " / ") + " RPM")
                 }
-                Text("CPU 温度是各核心的平均，最高的是核心 \(model.hottestCore.map { String($0.label.dropFirst(3)) } ?? "—") 号；70 °C 起偏热，90 °C 起过热。")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                let warm = Int(ThemeStore.shared.warmTemp)
+                let crit = Int(ThemeStore.shared.criticalTemp)
+                if let hottest = model.hottestCore {
+                    Text("CPU 温度是各核心的平均，最高的是核心 \(String(hottest.label.dropFirst(3))) 号；\(warm) °C 起偏热，\(crit) °C 起过热。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("CPU 温度是各传感器的平均；\(warm) °C 起偏热，\(crit) °C 起过热。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
             }
         }
     }
@@ -866,16 +1088,16 @@ struct PowerSection: View {
                 PanelTile(label: "芯片合计", text: model.chipMW.map(Fmt.watts) ?? "—", color: .primary, font: panelCompactFont)
                     .help("CPU + GPU + ANE 的功耗，也就是芯片这一部分的合计")
                 if model.systemPower != nil {
-                    PanelTile(label: "其他", text: model.otherPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", color: .gray, font: panelCompactFont)
+                    PanelTile(label: "其他", text: model.otherPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—", color: .gray, font: panelCompactFont)
                         .help("整机功率减去 CPU、GPU、ANE：内存、硬盘、风扇和芯片其余部分的功耗")
-                    PanelTile(label: "整机", text: model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", color: .purple, font: panelCompactFont)
+                    PanelTile(label: "整机", text: model.systemPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—", color: .purple, font: panelCompactFont)
                 }
                 PanelTile(label: "CPU 频率", text: model.cpuMHz.map(Fmt.freq) ?? "—", color: .orange, font: panelCompactFont)
                 PanelTile(label: "GPU 频率", text: model.gpuMHz.map(Fmt.freq) ?? "—", color: .green, font: panelCompactFont)
             }
             clusters
             PowerChart(model: model, showsGrid: true)
-                .frame(height: 54)
+                .frame(height: 44)
             HStack {
                 Text("热压力：\(model.power?.thermal ?? "—")")
                 Text("GPU 活跃 " + (fresh ? "\(Int((model.power?.gpuActive ?? 0).rounded()))%" : "—"))
@@ -906,11 +1128,13 @@ struct PowerSection: View {
                                     .minimumScaleFactor(0.7)
                             }
                             GeometryReader { geometry in
+                                let ratio = min(1, max(0, cluster.active / 100))
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(Color.primary.opacity(0.08))
                                     Capsule()
                                         .fill(clusterColor(cluster.name))
-                                        .frame(width: max(2, geometry.size.width * CGFloat(min(1, cluster.active / 100))))
+                                        .frame(width: max(2, geometry.size.width * CGFloat(ratio)))
+                                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: ratio)
                                 }
                             }
                             .frame(height: 3)
@@ -931,11 +1155,13 @@ struct MemorySection: View {
         VStack(alignment: .leading, spacing: 9) {
             // 已用的部分是蓝色，上面一半浅一点，看着有点立体感
             GeometryReader { geometry in
+                let fraction = min(1, max(0, model.mem.usedFraction))
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.07))
                     Capsule()
                         .fill(LinearGradient(colors: [.blue.opacity(0.65), .blue], startPoint: .top, endPoint: .bottom))
-                        .frame(width: max(6, geometry.size.width * CGFloat(model.mem.usedFraction)))
+                        .frame(width: max(6, geometry.size.width * CGFloat(fraction)))
+                        .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: fraction)
                 }
             }
             .frame(height: 10)
@@ -1058,16 +1284,21 @@ struct PowerChart: View {
 struct HUDView: View {
     @ObservedObject var model: MonitorModel
     @ObservedObject var settings: SettingsStore
+    @ObservedObject var theme: ThemeStore
 
     private var shown: [Metric] {
         Metric.allCases.filter { Settings.hudEnabled($0) && $0.isAvailable(in: model) }
     }
 
     var body: some View {
+        let hasWallpaper = theme.hasWallpaper(on: .hud)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
+                Image(systemName: theme.statusIcon.symbolName)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(theme.accentPreset == .system ? .orange : theme.accentColor)
                 Text("PowerBar")
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium))
                     .foregroundColor(.secondary)
                 Spacer()
                 Button { Settings.hud = false } label: {
@@ -1104,8 +1335,18 @@ struct HUDView: View {
         }
         .padding(12)
         .frame(width: 250)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.ultraThinMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.1)))
+        .background {
+            if hasWallpaper {
+                ZStack {
+                    WallpaperBackdrop(theme: theme, surface: .hud)
+                    Rectangle().fill(.ultraThinMaterial).opacity(theme.cardOpacity)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.ultraThinMaterial)
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(hasWallpaper ? 0.18 : 0.1)))
         .help("拖动可移动位置；在面板的“悬浮窗显示”里选择显示哪些项")
     }
 }

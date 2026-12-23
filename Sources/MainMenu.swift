@@ -29,6 +29,7 @@ enum MainMenu {
 
         let showItem = main.addItem(withTitle: "显示", action: nil, keyEquivalent: "")
         let showMenu = NSMenu(title: "显示")
+        @discardableResult
         func show(_ title: String, _ symbol: String, _ action: Selector, _ key: String) -> NSMenuItem {
             let item = showMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
             item.image = icon(symbol)

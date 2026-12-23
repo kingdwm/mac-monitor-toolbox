@@ -3,16 +3,22 @@ import Charts
 import SwiftUI
 
 struct DashboardView: View {
-    @ObservedObject var model: MonitorModel
+    // 顶层不直接订阅 model，把刷新范围收窄到各个数据卡片自身，减少 ScrollView 和静态卡片的每秒重算
+    let model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var updater: Updater
+    @ObservedObject var theme: ThemeStore
     @AppStorage("pb.chartRange") private var chartRange = 120
     // 由 DashboardView 持有，保证提示条里的状态不会在每秒刷新时被重置
     private let installState = InstallState()
 
     var body: some View {
-        ScrollView {
-            DashboardContent(model: model, settings: settings, updater: updater, installState: installState, chartRange: $chartRange)
+        ZStack {
+            WallpaperBackdrop(theme: theme, surface: .dashboard)
+            ScrollView {
+                DashboardContent(model: model, settings: settings, updater: updater, theme: theme,
+                                 installState: installState, chartRange: $chartRange, includesBackdrop: false)
+            }
         }
         .frame(minWidth: 760, minHeight: 600)
     }
@@ -20,34 +26,56 @@ struct DashboardView: View {
 
 /// 主窗口的全部内容（不含滚动容器，方便离屏渲染成图片）
 struct DashboardContent: View {
-    @ObservedObject var model: MonitorModel
+    let model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var updater: Updater
+    @ObservedObject var theme: ThemeStore
     @ObservedObject var installState: InstallState
     @Binding var chartRange: Int
-    /// 调试用：环境变量 POWERBAR_CARDS=power,memory,temp,stress,network,settings 只显示列出的卡片，
+    /// 离屏渲染时由内容自身垫一层壁纸背景；正常窗口模式下壁纸固定铺在 ScrollView 后面
+    var includesBackdrop = true
+    /// 调试用：环境变量 POWERBAR_CARDS=power,battery,memory,temp,stress,network,settings 只显示列出的卡片，
     /// 用来逐块排查主窗口的 CPU 占用；没设时全部显示
     private static let visibleCards = ProcessInfo.processInfo.environment["POWERBAR_CARDS"]
         .map { Set($0.split(separator: ",").map(String.init)) }
 
     var body: some View {
+        let showPower = shows("power") && theme.isCardVisible(.power)
+        let showMemory = shows("memory") && theme.isCardVisible(.memory)
+        let hasWallpaper = theme.hasWallpaper(on: .dashboard)
         VStack(spacing: 16) {
             header
-            if !model.powerFresh {
-                DaemonBanner(model: model, state: installState)
-            }
+            DaemonBannerSlot(model: model, state: installState)
             UpdateBanner(updater: updater)
-            HStack(alignment: .top, spacing: 16) {
-                if shows("power") { PowerCard(model: model, range: chartRange) }
-                if shows("memory") { MemoryCard(model: model, range: chartRange) }
+            if showPower || showMemory {
+                HStack(alignment: .top, spacing: 16) {
+                    if showPower { PowerCard(model: model, range: chartRange) }
+                    if showMemory { MemoryCard(model: model, range: chartRange) }
+                }
             }
-            if shows("temp") { TemperatureCard(model: model, range: chartRange) }
-            if shows("stress") { StressCard(model: model) }
-            if shows("network") { NetworkCard(model: model, range: chartRange) }
-            if shows("settings") { SettingsCard(model: model, settings: settings, updater: updater) }
+            if model.hasBattery, shows("battery"), theme.isCardVisible(.battery) { BatteryCard(model: model, range: chartRange) }
+            if shows("temp"), theme.isCardVisible(.temp) { TemperatureCard(model: model, range: chartRange) }
+            if shows("stress"), theme.isCardVisible(.stress) { StressCard(model: model) }
+            if shows("network"), theme.isCardVisible(.network) { NetworkCard(model: model, range: chartRange) }
+            if shows("settings") { SettingsCard(model: model, settings: settings, updater: updater, theme: theme) }
             AppFooter()
+                .padding(.horizontal, hasWallpaper ? 12 : 0)
+                .padding(.vertical, hasWallpaper ? 7 : 0)
+                .background {
+                    if hasWallpaper {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.regularMaterial)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(theme.cardOpacity * 0.55)))
+                    }
+                }
         }
         .padding(20)
+        .background {
+            if includesBackdrop {
+                WallpaperBackdrop(theme: theme, surface: .dashboard)
+            }
+        }
     }
 
     private func shows(_ card: String) -> Bool {
@@ -55,29 +83,69 @@ struct DashboardContent: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("PowerBar").font(.largeTitle.bold())
-                Text("CPU/GPU 功率、频率与温度 · 每个核心的频率与温度 · 整机功率 · 内存 · 网络 · 一键烤机").font(.caption).foregroundColor(.secondary)
+        let hasWallpaper = theme.hasWallpaper(on: .dashboard)
+        return HStack(alignment: .center) {
+            HStack(spacing: 10) {
+                Image(systemName: theme.statusIcon.symbolName)
+                    .font(.title2.weight(.bold))
+                    .foregroundColor(theme.accentPreset == .system ? .orange : theme.accentColor)
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((theme.accentPreset == .system ? Color.orange : theme.accentColor).opacity(0.14)))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PowerBar").font(.largeTitle.bold())
+                    Text("CPU/GPU 功率、频率与温度 · 整机与充电功率 · 内存 · 网络 · 自定义壁纸与 DIY").font(.caption).foregroundColor(.secondary)
+                }
             }
             Spacer()
-            status
+            DashboardHeaderStatus(model: model)
             SegmentedTabs(options: [120, 600, 1800],
                           title: { $0 == 120 ? "2 分钟" : $0 == 600 ? "10 分钟" : "30 分钟" },
                           selection: $chartRange)
                 .frame(width: 230)
                 .help("曲线显示最近多长时间的数据")
         }
+        .padding(.horizontal, hasWallpaper ? 14 : 0)
+        .padding(.vertical, hasWallpaper ? 10 : 0)
+        .background {
+            if hasWallpaper {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.regularMaterial)
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(theme.cardOpacity * 0.6)))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.14)))
+            }
+        }
     }
+}
 
-    /// 右上角的状态：烤机时红灯一明一暗，平时是静止的绿点
-    @ViewBuilder private var status: some View {
-        if model.stressRunning {
-            StatusPill(text: "烤机 \(Fmt.clock(model.stressElapsed))", color: .red)
-        } else if model.powerFresh {
-            StatusPill(text: "守护进程运行中", color: .green, active: false)
-        } else {
-            StatusPill(text: "守护进程未运行", color: .orange, active: false)
+private struct DashboardHeaderStatus: View {
+    @ObservedObject var model: MonitorModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if model.isPowerSavingActive {
+                StatusPill(text: "离电省电 \(Int(model.effectiveRefreshInterval))s", color: .teal, active: false)
+            }
+            if model.stressRunning {
+                StatusPill(text: "烤机 \(Fmt.clock(model.stressElapsed))", color: .red)
+            } else if model.powerFresh {
+                StatusPill(text: "守护进程运行中", color: .green, active: false)
+            } else {
+                StatusPill(text: "守护进程未运行", color: .orange, active: false)
+            }
+        }
+    }
+}
+
+private struct DaemonBannerSlot: View {
+    @ObservedObject var model: MonitorModel
+    @ObservedObject var state: InstallState
+
+    var body: some View {
+        if !model.powerFresh {
+            DaemonBanner(model: model, state: state)
         }
     }
 }
@@ -102,8 +170,7 @@ private struct Card<Content: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .glassCard(theme: .shared, surface: .dashboard, tint: tint, cornerRadius: 12)
     }
 }
 
@@ -159,11 +226,10 @@ private struct PowerCard: View {
                 tile("ANE 功率", model.powerFresh ? Fmt.watts(model.power?.aneMW ?? 0) : "—", .purple)
                 tile("芯片合计", model.chipMW.map(Fmt.watts) ?? "—", .primary)
                     .help("CPU + GPU + ANE 的功耗，也就是芯片这一部分的合计")
-                // 整机功率只有台式机的 SMC 里才有
                 if model.systemPower != nil {
-                    tile("其他功率", model.otherPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .gray)
+                    tile("其他功率", model.otherPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—", .gray)
                         .help("整机功率减去 CPU、GPU、ANE：内存、硬盘、风扇和芯片其余部分的功耗")
-                    tile("整机功率", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .purple)
+                    tile("整机功率", model.systemPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—", .purple)
                         .help("机器内部传感器报的整个机器的功耗。芯片合计 + 其他功率 = 整机功率；它不是插座上的市电功率")
                 }
                 tile("CPU 频率", model.cpuMHz.map(Fmt.freq) ?? "—", .orange)
@@ -181,7 +247,9 @@ private struct PowerCard: View {
     /// 每个核心一根频率柱，按所属核心簇着色
     private var cores: some View {
         let cores = model.cores
-        let rows = stride(from: 0, to: cores.count, by: 9).map { Array(cores[$0..<min($0 + 9, cores.count)]) }
+        // ≤10 核排成整洁的一行，更多核心均分成两行（如 12 核 6+6、18 核 9+9），避免多出一颗孤立核心
+        let perRow = cores.count <= 10 ? max(1, cores.count) : max(1, (cores.count + 1) / 2)
+        let rows = stride(from: 0, to: cores.count, by: perRow).map { Array(cores[$0..<min($0 + perRow, cores.count)]) }
         return VStack(alignment: .leading, spacing: 6) {
             Text("每个核心的频率 (MHz)").font(.caption).foregroundColor(.secondary)
             // 核心簇汇总：活跃频率 · 活跃时间占比
@@ -249,10 +317,12 @@ private struct CoreCell: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             ZStack(alignment: .bottom) {
+                let height = max(3, 34 * CGFloat(core.mhz) / coreFrequencyScale)
                 Capsule().fill(Color.primary.opacity(0.07))
                 Capsule()
                     .fill(clusterColor(core.cluster))
-                    .frame(height: max(3, 34 * CGFloat(core.mhz) / coreFrequencyScale))
+                    .frame(height: height)
+                    .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.3) : nil, value: height)
             }
             .frame(width: 12, height: 34)
             Text("\(core.index)")
@@ -261,6 +331,135 @@ private struct CoreCell: View {
         }
         .frame(maxWidth: .infinity)
         .help("核心 \(core.index) · \(core.cluster) 簇 · \(Fmt.freq(core.mhz)) · 活跃 \(String(format: "%.0f", core.active))%")
+    }
+}
+
+// MARK: - 充电与电池（仅 Mac 笔记本显示）
+
+private struct BatteryCard: View {
+    @ObservedObject var model: MonitorModel
+    let range: Int
+
+    var body: some View {
+        let batt = model.battery
+        let tint = batt.map(chargeColor) ?? .teal
+        let symbol = (batt?.isExternalConnected == true) ? "bolt.batteryblock.fill" : "battery.75"
+        Card(title: "充电与电池", symbol: symbol, tint: tint) {
+            if let batt {
+                HStack(spacing: 8) {
+                    tile("电源输入",
+                         batt.isExternalConnected
+                             ? (batt.inputPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—")
+                             : "未插电",
+                         batt.isExternalConnected ? tint : .secondary)
+                        .help("充电器/外接电源当前输入到笔记本的实时总功率（含整机供电与电池充电）")
+                    tile("电池功率",
+                         batt.batteryPower.map(Fmt.signedWatts) ?? "—",
+                         batteryPowerColor(batt.batteryPower))
+                        .help("进出电池的净功率：正数为充入电池，负数为电池放电，0 表示已充满或由外接电源直供")
+                    tile(batt.isExternalConnected ? "实时电参" : "电池电参",
+                         electricalText(batt),
+                         .primary)
+                        .help(batt.isExternalConnected ? "充电器直流输入端的实时电压与电流" : "电池端的实时电压与放电电流")
+                    tile("适配器规格",
+                         batt.adapterWatts.map { "\($0) W" } ?? (batt.isExternalConnected ? "外接电源" : "未连接"),
+                         batt.isExternalConnected ? .blue : .secondary)
+                        .help(adapterHelp(batt))
+                    tile("当前电量", "\(batt.percentage)%", tint)
+                }
+
+                // 电量条（充电时带 Core Animation GPU 流光）
+                ChargingFlowBar(fraction: Double(batt.percentage) / 100.0,
+                                tint: tint,
+                                isCharging: batt.isCharging,
+                                height: 8,
+                                animated: ThemeStore.shared.shouldAnimate)
+
+                HStack(spacing: 16) {
+                    fact("状态", batt.stateText)
+                    if let mins = batt.timeRemainingMinutes {
+                        fact(batt.isCharging ? "预计充满" : "预计剩余", Fmt.minutes(mins))
+                    }
+                    if model.systemPower == nil, let sysLoad = batt.telemetrySystemLoad {
+                        fact("系统负载", Fmt.watts(Int((sysLoad * 1000).rounded())))
+                    }
+                    if let av = batt.adapterVoltage, let ai = batt.adapterCurrent {
+                        fact("协商档位", String(format: "%.0f V · %.2f A", av, ai))
+                    }
+                    if let bv = batt.batteryVoltage {
+                        fact("电池电压", Fmt.voltage(bv))
+                    }
+                    if let temp = batt.batteryTemp {
+                        fact("电池温度", Fmt.temp(temp))
+                    }
+                    if let cycles = batt.cycleCount {
+                        fact("循环", "\(cycles) 次")
+                    }
+                    if let health = batt.healthPercent {
+                        fact("健康度", String(format: "%.1f%%", health))
+                    }
+                }
+
+                chart
+
+                Text("电源输入优先取 SMC 直流输入传感器（PDTR / VD0R / ID0R，每秒实时刷新），不支持时自动回退至电池遥测；电池功率正数为充入、负数为放电，不需要守护进程。")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                Text("正在读取电池与充电传感器…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func electricalText(_ batt: BatteryInfo) -> String {
+        if batt.isExternalConnected, let v = batt.inputVoltage, let i = batt.inputCurrent {
+            return String(format: "%.1fV · %.2fA", v, i)
+        }
+        if let v = batt.batteryVoltage, let i = batt.batteryCurrent {
+            return String(format: "%.1fV · %.2fA", v, i)
+        }
+        return "—"
+    }
+
+    private func adapterHelp(_ batt: BatteryInfo) -> String {
+        guard batt.isExternalConnected else { return "当前未连接外部电源适配器" }
+        var parts: [String] = []
+        if let w = batt.adapterWatts { parts.append("额定 \(w) W") }
+        if let v = batt.adapterVoltage, let i = batt.adapterCurrent {
+            parts.append(String(format: "%.1f V · %.2f A", v, i))
+        }
+        if let desc = batt.adapterDescription, !desc.isEmpty { parts.append(desc) }
+        return parts.isEmpty ? "已连接外接电源" : parts.joined(separator: " · ")
+    }
+
+    private var chart: some View {
+        let input = model.series(model.inputPowerHistory, seconds: range)
+        let batt = model.series(model.batteryPowerHistory, seconds: range)
+        let maxVal = max(input.map(\.value).max() ?? 0, batt.map(\.value).max() ?? 0, 5)
+        let minVal = min(batt.map(\.value).min() ?? 0, 0)
+        let top = niceCeil(maxVal * 1.15)
+        let bottom = minVal < -0.1 ? -niceCeil(abs(minVal) * 1.15) : 0
+        return Chart {
+            ForEach(input) { point in
+                LineMark(x: .value("时间", point.time), y: .value("功率", point.value), series: .value("系列", "电源输入"))
+                    .foregroundStyle(by: .value("系列", "电源输入"))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(batt) { point in
+                LineMark(x: .value("时间", point.time), y: .value("功率", point.value), series: .value("系列", "电池功率"))
+                    .foregroundStyle(by: .value("系列", "电池功率"))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .chartForegroundStyleScale(["电源输入": Color.teal, "电池功率": Color.green])
+        .chartXScale(domain: Date().addingTimeInterval(-Double(range))...Date())
+        .chartYScale(domain: bottom...top)
+        .chartXAxis { timeAxis(range: range) }
+        .chartYAxisLabel("W")
+        .chartLegend(position: .topLeading, alignment: .leading, spacing: 12)
+        .frame(height: 150)
     }
 }
 
@@ -304,7 +503,7 @@ private struct TemperatureCard: View {
                         fact("风扇", model.fans.enumerated().map { "\($0.offset + 1) 号 \(String($0.element)) RPM" }.joined(separator: " · "))
                     }
                 }
-                Text("CPU 温度是各核心传感器的平均，GPU、内存同理；核心编号是传感器自己的顺序，苹果没有公开传感器和核心的对应关系。70 °C 起偏热变橙，90 °C 起过热变红。")
+                Text("CPU 温度是各传感器的平均，GPU、内存同理；核心编号是传感器自己的顺序，苹果没有公开传感器和核心的对应关系。\(Int(ThemeStore.shared.warmTemp)) °C 起偏热变橙，\(Int(ThemeStore.shared.criticalTemp)) °C 起过热变红。")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -444,8 +643,8 @@ private struct StressCard: View {
                 statTile("GPU 功率", model.gpuMW.map(Fmt.watts) ?? "—", peak: Fmt.watts(model.stressPeakGpuMW), .green)
                 statTile("GPU 温度", model.gpuMaxTemp.map(Fmt.temp) ?? "—",
                          peak: model.stressPeakGpuTemp.map(Fmt.temp) ?? "—", model.gpuMaxTemp.map(heatColor) ?? .primary)
-                statTile("整机", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—",
-                         peak: model.stressPeakSystemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .purple)
+                statTile("整机", model.systemPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—",
+                         peak: model.stressPeakSystemPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—", .purple)
                 statTile("风扇", model.fans.max().map { "\($0) RPM" } ?? "—",
                          peak: model.stressPeakFanRPM > 0 ? "\(model.stressPeakFanRPM) RPM" : "—", .primary)
             }
@@ -455,7 +654,7 @@ private struct StressCard: View {
     private func reportView(_ report: StressTest.Report) -> some View {
         var parts = ["CPU 峰值 \(Fmt.watts(report.peakCpuMW))\(report.peakCpuTemp.map { " / " + Fmt.temp($0) } ?? "")",
                      "GPU 峰值 \(Fmt.watts(report.peakGpuMW))\(report.peakGpuTemp.map { " / " + Fmt.temp($0) } ?? "")"]
-        if let power = report.peakSystemPower { parts.append("整机峰值 \(Fmt.watts(Int(power * 1000)))") }
+        if let power = report.peakSystemPower { parts.append("整机峰值 \(Fmt.watts(Int((power * 1000).rounded())))") }
         if report.peakFanRPM > 0 { parts.append("风扇最高 \(String(report.peakFanRPM)) RPM") }
         return VStack(alignment: .leading, spacing: 4) {
             Text("上次烤机：\(Fmt.duration(report.seconds))，\(report.reason.rawValue)").font(.callout)
@@ -525,12 +724,14 @@ private struct MemoryCard: View {
 
     private var stackedBar: some View {
         GeometryReader { geometry in
+            // 5 段之间有 4 条 2 pt 间距，总宽先扣掉 8 pt 免得最后一段被圆角裁掉
+            let usable = max(0, geometry.size.width - 8)
             HStack(spacing: 2) {
-                segment(model.mem.appMemory, .blue, width: geometry.size.width)
-                segment(model.mem.wired, .indigo, width: geometry.size.width)
-                segment(model.mem.compressed, .purple, width: geometry.size.width)
-                segment(model.mem.cached, .teal, width: geometry.size.width)
-                segment(model.mem.free, Color(nsColor: .systemGray), width: geometry.size.width)
+                segment(model.mem.appMemory, .blue, width: usable)
+                segment(model.mem.wired, .indigo, width: usable)
+                segment(model.mem.compressed, .purple, width: usable)
+                segment(model.mem.cached, .teal, width: usable)
+                segment(model.mem.free, Color(nsColor: .systemGray), width: usable)
             }
         }
         .frame(height: 14)
@@ -539,7 +740,11 @@ private struct MemoryCard: View {
 
     private func segment(_ bytes: UInt64, _ color: Color, width: CGFloat) -> some View {
         let fraction = bytes.fraction(of: model.mem.total)
-        return Rectangle().fill(color).frame(width: max(2, width * fraction))
+        let segWidth = max(2, width * fraction)
+        return Rectangle()
+            .fill(color)
+            .frame(width: segWidth)
+            .animation(ThemeStore.shared.shouldAnimate ? .easeOut(duration: 0.35) : nil, value: segWidth)
     }
 
     private var legend: some View {
@@ -663,52 +868,62 @@ private struct SettingsCard: View {
     let model: MonitorModel
     @ObservedObject var settings: SettingsStore
     @ObservedObject var updater: Updater
+    @ObservedObject var theme: ThemeStore
     // 菜单栏放不下、自动精简了的时候，"菜单栏显示"下面有一句提示
     @ObservedObject var statusLayout = StatusBarController.LayoutState.shared
 
+    private var configurableMetrics: [Metric] {
+        Metric.allCases.filter { $0 != .chargePower || model.hasBattery }
+    }
+
     var body: some View {
-        Card(title: "设置", symbol: "gearshape", tint: .gray) {
-            MetricSwitches(settings: settings, title: "菜单栏显示",
-                           extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
-                           extraTitle: "功率小曲线",
-                           binding: MetricBinding.status)
-            if let note = statusLayout.note {
-                StatusFitNote(note: note)
+        VStack(spacing: 16) {
+            Card(title: "外观、自定义壁纸与 DIY", symbol: "paintbrush.fill", tint: theme.accentColor) {
+                DIYCustomizationPanel(theme: theme, hasBattery: model.hasBattery)
             }
-            MetricSwitches(settings: settings, title: "悬浮窗显示",
-                           extra: Binding(get: { Settings.hudChart }, set: { Settings.hudChart = $0 }),
-                           binding: MetricBinding.hud)
-            HStack(spacing: 18) {
-                Toggle("桌面悬浮窗", isOn: Binding(get: { Settings.hud }, set: { Settings.hud = $0 }))
+            Card(title: "监控与系统设置", symbol: "gearshape", tint: .gray) {
+                MetricSwitches(settings: settings, metrics: configurableMetrics, title: "菜单栏显示",
+                               extra: Binding(get: { Settings.statusSparkline }, set: { Settings.statusSparkline = $0 }),
+                               extraTitle: "功率小曲线",
+                               binding: MetricBinding.status)
+                if let note = statusLayout.note {
+                    StatusFitNote(note: note)
+                }
+                MetricSwitches(settings: settings, metrics: configurableMetrics, title: "悬浮窗显示",
+                               extra: Binding(get: { Settings.hudChart }, set: { Settings.hudChart = $0 }),
+                               binding: MetricBinding.hud)
+                HStack(spacing: 18) {
+                    Toggle("桌面悬浮窗", isOn: Binding(get: { Settings.hud }, set: { Settings.hud = $0 }))
+                        .toggleStyle(.checkbox)
+                    Toggle("在程序坞显示图标", isOn: Binding(get: { Settings.dockIcon }, set: { Settings.dockIcon = $0 }))
+                        .toggleStyle(.checkbox)
+                        .help("关闭后只留在菜单栏，不占程序坞位置")
+                    Toggle("开机自动启动", isOn: Binding(get: { LaunchAgent.isEnabled }, set: { LaunchAgent.setEnabled($0) }))
+                        .toggleStyle(.checkbox)
+                        .help("登录后在后台启动，不打开主窗口")
+                }
+                Toggle("释放内存时压缩闲置内存", isOn: Binding(get: { Settings.releaseCompact }, set: { Settings.releaseCompact = $0 }))
                     .toggleStyle(.checkbox)
-                Toggle("在程序坞显示图标", isOn: Binding(get: { Settings.dockIcon }, set: { Settings.dockIcon = $0 }))
-                    .toggleStyle(.checkbox)
-                    .help("关闭后只留在菜单栏，不占程序坞位置")
-                Toggle("开机自动启动", isOn: Binding(get: { LaunchAgent.isEnabled }, set: { LaunchAgent.setEnabled($0) }))
-                    .toggleStyle(.checkbox)
-                    .help("登录后在后台启动，不打开主窗口")
-            }
-            Toggle("释放内存时压缩闲置内存", isOn: Binding(get: { Settings.releaseCompact }, set: { Settings.releaseCompact = $0 }))
-                .toggleStyle(.checkbox)
-                .help("关闭后只清理文件缓存；开启会短暂占用较多 CPU")
-            HStack(spacing: 10) {
-                Toggle("自动检查更新", isOn: Binding(get: { Settings.checkUpdates }, set: { Settings.checkUpdates = $0 }))
-                    .toggleStyle(.checkbox)
-                    .help("启动后和之后每 6 小时问一次 GitHub 上最新的版本号")
-                Button(updater.isChecking ? "正在检查…" : "检查更新") { updater.check(manual: true) }
-                    .buttonStyle(SoftButtonStyle())
-                    .disabled(updater.isChecking || updater.isBusy)
-                Text(updater.statusLine)
-                    .font(.caption)
+                    .help("关闭后只清理文件缓存；开启会短暂占用较多 CPU")
+                HStack(spacing: 10) {
+                    Toggle("自动检查更新", isOn: Binding(get: { Settings.checkUpdates }, set: { Settings.checkUpdates = $0 }))
+                        .toggleStyle(.checkbox)
+                        .help("启动后和之后每 6 小时问一次 GitHub 上最新的版本号")
+                    Button(updater.isChecking ? "正在检查…" : "检查更新") { updater.check(manual: true) }
+                        .buttonStyle(SoftButtonStyle())
+                        .disabled(updater.isChecking || updater.isBusy)
+                    Text(updater.statusLine)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .help("检查更新只连 GitHub（api.github.com、github.com 和它的资源服务器），只发一个带版本号的普通请求，不带这台机器的任何信息")
+                    Spacer()
+                }
+                Text("已用内存 = App 内存 + 联动 + 已压缩（扣除可清除页，与活动监视器同源）。功率和频率来自 powermetrics 守护进程；温度、风扇、整机功率和充电功率来自机器内部传感器，不需要守护进程。")
+                    .font(.caption2)
                     .foregroundColor(.secondary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .help("检查更新只连 GitHub（api.github.com、github.com 和它的资源服务器），只发一个带版本号的普通请求，不带这台机器的任何信息")
-                Spacer()
             }
-            Text("已用内存 = App 内存 + 联动 + 已压缩（活动监视器口径）。功率和频率来自 powermetrics 守护进程，是芯片的估算值；温度、风扇和整机功率来自机器内部的传感器，不需要守护进程。")
-                .font(.caption2)
-                .foregroundColor(.secondary)
         }
     }
 }
@@ -737,7 +952,7 @@ final class InstallState: ObservableObject {
             report = nil
             return
         }
-        guard force, !model.powerFresh else { return }
+        guard force || diagnosis == nil else { return }
         diagnosing = true
         DispatchQueue.global(qos: .userInitiated).async {
             let report = DaemonDoctor.run()
@@ -820,11 +1035,11 @@ private struct DaemonBanner: View {
         state.installing = true
         state.diagnosis = nil
         state.report = nil
-        DaemonInstaller.install { result in
+        DaemonInstaller.install { [weak model] result in
             state.installing = false
             switch result {
             case .success:
-                model.tick()
+                model?.tick()
                 state.message = "守护进程已经装上并启动，正在等它出数据…"
                 // 正常两三秒就有数据；等了还没有就查原因
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak model] in
@@ -835,7 +1050,7 @@ private struct DaemonBanner: View {
                 state.message = "已取消，没有做任何改动。"
             case .failure(let text):
                 state.message = "安装失败：\(text)"
-                state.diagnose(model: model, force: true)
+                if let model { state.diagnose(model: model, force: true) }
             }
         }
     }

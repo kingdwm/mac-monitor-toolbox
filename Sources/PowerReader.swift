@@ -1,7 +1,8 @@
+import Darwin
 import Foundation
 
 /// 一个核心簇的活跃频率和活跃时间占比
-struct ClusterFreq: Identifiable, Equatable {
+struct ClusterFreq: Identifiable, Equatable, Decodable {
     let name: String
     let mhz: Int
     let active: Double
@@ -9,16 +10,16 @@ struct ClusterFreq: Identifiable, Equatable {
 }
 
 /// 一个核心的频率和活跃时间占比
-struct CoreFreq: Identifiable, Equatable {
+struct CoreFreq: Identifiable, Equatable, Decodable {
     let index: Int
-    /// 所属核心簇（P0 / P1 / S…）
+    /// 所属核心簇（P0 / P1 / S / E…）
     let cluster: String
     let mhz: Int
     let active: Double
     var id: Int { index }
 }
 
-struct PowerSample {
+struct PowerSample: Equatable {
     let cpuMW: Int
     let gpuMW: Int
     let aneMW: Int
@@ -50,40 +51,66 @@ enum PowerReader {
         var isFresh: Bool { age <= PowerReader.maxAge }
     }
 
+    private struct WirePayload: Decodable {
+        let cpu_mw: Int?
+        let gpu_mw: Int?
+        let ane_mw: Int?
+        let combined_mw: Int?
+        let thermal: String?
+        let clusters: [ClusterFreq]?
+        let cores: [CoreFreq]?
+        let gpu_mhz: Int?
+        let gpu_active: Double?
+    }
+
+    private struct CacheKey: Equatable {
+        let path: String
+        let inode: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cachedKey: CacheKey?
+    private static var cachedSample: PowerSample?
+    private static let decoder = JSONDecoder()
+
     static func read() -> Reading? {
-        let url = URL(fileURLWithPath: path)
-        guard let data = try? Data(contentsOf: url),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let currentPath = path
+        var st = stat()
+        guard stat(currentPath, &st) == 0 else { return nil }
 
-        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        let age = modified.map { Date().timeIntervalSince($0) } ?? .infinity
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+        let age = max(0, Date().timeIntervalSince1970 - mtime)
+        let key = CacheKey(path: currentPath, inode: st.st_ino, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
 
-        let clusters = (object["clusters"] as? [[String: Any]] ?? []).map { entry in
-            ClusterFreq(
-                name: entry["name"] as? String ?? "?",
-                mhz: entry["mhz"] as? Int ?? 0,
-                active: entry["active"] as? Double ?? 0
-            )
+        // 文件 inode 和修改时间没变就直接复用上次解析结果，省掉重复读盘和 JSON 解码
+        cacheLock.lock()
+        if cachedKey == key, let sample = cachedSample {
+            cacheLock.unlock()
+            return Reading(sample: sample, age: age)
         }
-        let cores = (object["cores"] as? [[String: Any]] ?? []).map { entry in
-            CoreFreq(
-                index: entry["index"] as? Int ?? 0,
-                cluster: entry["cluster"] as? String ?? "?",
-                mhz: entry["mhz"] as? Int ?? 0,
-                active: entry["active"] as? Double ?? 0
-            )
-        }
+        cacheLock.unlock()
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: currentPath)),
+              let payload = try? decoder.decode(WirePayload.self, from: data) else { return nil }
+
         let sample = PowerSample(
-            cpuMW: object["cpu_mw"] as? Int ?? 0,
-            gpuMW: object["gpu_mw"] as? Int ?? 0,
-            aneMW: object["ane_mw"] as? Int ?? 0,
-            combinedMW: object["combined_mw"] as? Int ?? 0,
-            thermal: object["thermal"] as? String ?? "unknown",
-            clusters: clusters,
-            cores: cores,
-            gpuMHz: object["gpu_mhz"] as? Int ?? 0,
-            gpuActive: object["gpu_active"] as? Double ?? 0
+            cpuMW: payload.cpu_mw ?? 0,
+            gpuMW: payload.gpu_mw ?? 0,
+            aneMW: payload.ane_mw ?? 0,
+            combinedMW: payload.combined_mw ?? 0,
+            thermal: payload.thermal ?? "unknown",
+            clusters: payload.clusters ?? [],
+            cores: payload.cores ?? [],
+            gpuMHz: payload.gpu_mhz ?? 0,
+            gpuActive: payload.gpu_active ?? 0
         )
+
+        cacheLock.lock()
+        cachedKey = key
+        cachedSample = sample
+        cacheLock.unlock()
         return Reading(sample: sample, age: age)
     }
 }

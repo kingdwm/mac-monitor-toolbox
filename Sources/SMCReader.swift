@@ -36,7 +36,7 @@ struct SMCKeyData {
     static let isLayoutValid = stride == 80
 }
 
-/// 通过 AppleSMC 用户客户端读 SMC 键：芯片里的温度传感器（逐核心、GPU、内存、硬盘）、风扇转速等。不需要 root。
+/// 通过 AppleSMC 用户客户端读 SMC 键：芯片里的温度传感器（逐核心、GPU、内存、硬盘）、风扇转速、整机和充电功率等。不需要 root。
 /// 只能始终在同一条串行队列上调用。
 final class SMCReader {
     private enum Command: UInt8 {
@@ -45,24 +45,55 @@ final class SMCReader {
         case readKeyInfo = 9
     }
 
+    private struct KeyInfo {
+        let size: UInt32
+        let type: UInt32
+    }
+
+    // 预计算的 4 字符类型码，避免每次读键都在堆上拼 String
+    private static let typeFlt = code("flt ")
+    private static let typeIoft = code("ioft")
+    private static let typeUi8 = code("ui8 ")
+    private static let typeUi16 = code("ui16")
+    private static let typeSi16 = code("si16")
+    private static let typeUi32 = code("ui32")
+    private static let typeSi32 = code("si32")
+    private static let typeSp78 = code("sp78")
+    private static let typeFpe2 = code("fpe2")
+
     private var conn: io_connect_t = 0
-    /// 键的类型和长度不会变，第一次读到后缓存
-    private var keyInfo: [UInt32: (size: UInt32, type: UInt32)] = [:]
+    /// 键的类型和长度不会变，查过一次后缓存（包括不存在的键，存 nil 避免每秒重复向内核查询）
+    private var keyInfo: [UInt32: KeyInfo?] = [:]
 
     init?() {
         guard SMCKeyData.isLayoutValid else { return nil }
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSMC"), &iterator) == KERN_SUCCESS else { return nil }
-        let device = IOIteratorNext(iterator)
-        IOObjectRelease(iterator)
-        guard device != 0 else { return nil }
-        let status = IOServiceOpen(device, mach_task_self_, 0, &conn)
-        IOObjectRelease(device)
-        guard status == KERN_SUCCESS else { return nil }
+        guard openConnection() else { return nil }
     }
 
     deinit {
         if conn != 0 { IOServiceClose(conn) }
+    }
+
+    /// 休眠唤醒或内核连接异常后重新打开 AppleSMC 连接并刷新键缓存
+    @discardableResult
+    func reconnect() -> Bool {
+        if conn != 0 {
+            IOServiceClose(conn)
+            conn = 0
+        }
+        keyInfo.removeAll(keepingCapacity: true)
+        return openConnection()
+    }
+
+    private func openConnection() -> Bool {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSMC"), &iterator) == KERN_SUCCESS else { return false }
+        let device = IOIteratorNext(iterator)
+        IOObjectRelease(iterator)
+        guard device != 0 else { return false }
+        let status = IOServiceOpen(device, mach_task_self_, 0, &conn)
+        IOObjectRelease(device)
+        return status == KERN_SUCCESS && conn != 0
     }
 
     static func code(_ key: String) -> UInt32 {
@@ -73,53 +104,114 @@ final class SMCReader {
         String(bytes: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xff) }, encoding: .ascii) ?? ""
     }
 
-    /// 读一个键并换算成数值。键不存在、读失败或者值是 0（这台机器上没有这个传感器）时返回 nil。
-    func value(_ key: String) -> Double? {
-        guard let entry = raw(key) else { return nil }
-        let bytes = entry.bytes
-        switch entry.type {
-        case "flt ", "ioft":
-            // Apple 芯片上的浮点键是小端 Float32
-            let float = bytes.withUnsafeBytes { $0.load(as: Float32.self) }
-            guard float.isFinite else { return nil }
-            return Double(float)
-        case "ui8 ": return Double(bytes[0])
-        case "ui16": return Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
-        case "ui32": return Double(bytes.prefix(4).reduce(0) { $0 << 8 | UInt32($1) })
-        case "si32": return Double(Int32(bitPattern: bytes.prefix(4).reduce(0) { $0 << 8 | UInt32($1) }))
-        case "sp78": return Double(Int16(bitPattern: UInt16(bytes[0]) << 8 | UInt16(bytes[1]))) / 256
-        case "fpe2": return Double((Int(bytes[0]) << 6) + (Int(bytes[1]) >> 2))
-        default: return nil
+    /// 检查一个键在当前机器的 SMC 中是否存在（结果会缓存）
+    func hasKey(_ key: String) -> Bool {
+        guard key.utf8.count == 4, conn != 0 else { return false }
+        return info(for: Self.code(key)) != nil
+    }
+
+    /// 读一个键并换算成数值。allowZero 为 false 时全 0 字节视为无此传感器并返回 nil；
+    /// 风扇转速（停转时 0 RPM）和直流输入功率（未插电时 0 W）传 allowZero: true。
+    func value(_ key: String, allowZero: Bool = false) -> Double? {
+        guard key.utf8.count == 4 else { return nil }
+        return value(code: Self.code(key), allowZero: allowZero)
+    }
+
+    /// 按预先算好的 4 字节键码读取并解码，零堆内存分配。
+    func value(code: UInt32, allowZero: Bool = false) -> Double? {
+        guard conn != 0, let info = info(for: code) else { return nil }
+        var input = SMCKeyData()
+        input.key = code
+        input.keySize = info.size
+        input.data8 = Command.readBytes.rawValue
+        guard let output = call(&input), output.result == 0 else { return nil }
+
+        let size = Int(info.size)
+        return withUnsafeBytes(of: output.bytes) { buffer -> Double? in
+            if !allowZero {
+                var nonZero = false
+                for i in 0..<size where buffer[i] != 0 {
+                    nonZero = true
+                    break
+                }
+                guard nonZero else { return nil }
+            }
+            switch info.type {
+            case Self.typeFlt, Self.typeIoft:
+                guard size >= 4 else { return nil }
+                // Apple 芯片上的浮点键是小端 Float32
+                let float = buffer.loadUnaligned(as: Float32.self)
+                guard float.isFinite else { return nil }
+                return Double(float)
+            case Self.typeUi8:
+                guard size >= 1 else { return nil }
+                return Double(buffer[0])
+            case Self.typeUi16:
+                guard size >= 2 else { return nil }
+                return Double(UInt16(buffer[0]) << 8 | UInt16(buffer[1]))
+            case Self.typeSi16:
+                guard size >= 2 else { return nil }
+                return Double(Int16(bitPattern: UInt16(buffer[0]) << 8 | UInt16(buffer[1])))
+            case Self.typeUi32:
+                guard size >= 4 else { return nil }
+                let raw = UInt32(buffer[0]) << 24 | UInt32(buffer[1]) << 16 | UInt32(buffer[2]) << 8 | UInt32(buffer[3])
+                return Double(raw)
+            case Self.typeSi32:
+                guard size >= 4 else { return nil }
+                let raw = UInt32(buffer[0]) << 24 | UInt32(buffer[1]) << 16 | UInt32(buffer[2]) << 8 | UInt32(buffer[3])
+                return Double(Int32(bitPattern: raw))
+            case Self.typeSp78:
+                guard size >= 2 else { return nil }
+                return Double(Int16(bitPattern: UInt16(buffer[0]) << 8 | UInt16(buffer[1]))) / 256
+            case Self.typeFpe2:
+                guard size >= 2 else { return nil }
+                return Double((Int(buffer[0]) << 6) + (Int(buffer[1]) >> 2))
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// 按小端 16 位整数读取 SMC 键（Apple 芯片的 B0AV / B0AC 等电池遥测键以小端存储）
+    func littleEndianInt16(code: UInt32, signed: Bool, allowZero: Bool = true) -> Int? {
+        guard conn != 0, let info = info(for: code), info.size >= 2 else { return nil }
+        var input = SMCKeyData()
+        input.key = code
+        input.keySize = info.size
+        input.data8 = Command.readBytes.rawValue
+        guard let output = call(&input), output.result == 0 else { return nil }
+        return withUnsafeBytes(of: output.bytes) { buffer -> Int? in
+            if !allowZero, buffer[0] == 0, buffer[1] == 0 { return nil }
+            let raw = UInt16(buffer[0]) | (UInt16(buffer[1]) << 8)
+            return signed ? Int(Int16(bitPattern: raw)) : Int(raw)
         }
     }
 
     /// 读一个键的原始字节
-    func raw(_ key: String) -> (type: String, bytes: [UInt8])? {
+    func raw(_ key: String, allowZero: Bool = false) -> (type: String, bytes: [UInt8])? {
         guard key.utf8.count == 4, conn != 0 else { return nil }
         let code = SMCReader.code(key)
+        guard let info = info(for: code) else { return nil }
         var input = SMCKeyData()
         input.key = code
-        if let info = keyInfo[code] {
-            input.keySize = info.size
-        } else {
-            input.data8 = Command.readKeyInfo.rawValue
-            guard let output = call(&input), output.result == 0, output.keySize > 0, output.keySize <= 32 else { return nil }
-            keyInfo[code] = (output.keySize, output.keyType)
-            input.keySize = output.keySize
-        }
+        input.keySize = info.size
         input.data8 = Command.readBytes.rawValue
         guard let output = call(&input), output.result == 0 else { return nil }
-        let bytes = withUnsafeBytes(of: output.bytes) { Array($0) }
-        // 全 0 表示这台机器上没有这个传感器
-        guard bytes.prefix(Int(input.keySize)).contains(where: { $0 != 0 }) else { return nil }
-        return (SMCReader.name(keyInfo[code]!.type), Array(bytes.prefix(Int(input.keySize))))
+        let size = Int(info.size)
+        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(size)) }
+        if !allowZero {
+            guard bytes.contains(where: { $0 != 0 }) else { return nil }
+        }
+        return (SMCReader.name(info.type), bytes)
     }
 
     /// 按序号列出全部键名
     func allKeys() -> [String] {
         guard let count = value("#KEY") else { return [] }
+        let total = Int(count)
         var keys: [String] = []
-        for index in 0..<Int(count) {
+        keys.reserveCapacity(total)
+        for index in 0..<total {
             var input = SMCKeyData()
             input.data8 = Command.readIndex.rawValue
             input.data32 = UInt32(index)
@@ -128,6 +220,22 @@ final class SMCReader {
             }
         }
         return keys
+    }
+
+    private func info(for code: UInt32) -> KeyInfo? {
+        if let cached = keyInfo[code] {
+            return cached
+        }
+        var input = SMCKeyData()
+        input.key = code
+        input.data8 = Command.readKeyInfo.rawValue
+        guard let output = call(&input), output.result == 0, output.keySize > 0, output.keySize <= 32 else {
+            keyInfo[code] = .some(nil)
+            return nil
+        }
+        let entry = KeyInfo(size: output.keySize, type: output.keyType)
+        keyInfo[code] = entry
+        return entry
     }
 
     private func call(_ input: inout SMCKeyData) -> SMCKeyData? {

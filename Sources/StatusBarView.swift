@@ -3,9 +3,9 @@ import AppKit
 // MARK: - 菜单栏里自己画的那一块
 
 /// 菜单栏里的一格读数
-struct StatusPart {
+struct StatusPart: Equatable {
     /// 同一组的读数挨在一起，不同组之间画一条细分隔线
-    enum Group { case power, frequency, temperature, system, memory, network }
+    enum Group { case power, frequency, temperature, system, battery, memory, network }
 
     let label: String
     let value: String
@@ -14,25 +14,27 @@ struct StatusPart {
 }
 
 /// 功率小曲线的一个点，单位 W
-struct SparkPoint {
+struct SparkPoint: Equatable {
     var cpu: Double
     var gpu: Double
 }
 
 /// 烤机时图标外圈的进度环和旁边的计时
-struct StressBadge {
+struct StressBadge: Equatable {
     /// 已经烤了的占比；一直烤（手动停止）时为 nil，这时进度环一明一暗地闪
     var progress: Double?
     var text: String
 }
 
 /// 菜单栏这一刻要显示的全部内容，每秒由 StatusBarController 算好交过来
-struct StatusBarContent {
+struct StatusBarContent: Equatable {
     var parts: [StatusPart] = []
+    var iconSymbol: String = StatusIconStyle.bolt.symbolName
+    var prefix: String = ""
     var iconColor: NSColor = .tertiaryLabelColor
     var sparkline: [SparkPoint] = []
     var showsSparkline = false
-    /// 菜单栏放不下时省掉各格的标签，只留读数（单位和颜色已经看得出是哪一项）
+    /// 菜单栏放不下或用户开启紧凑模式时省掉各格的标签，只留读数
     var showsLabels = true
     var stress: StressBadge? = nil
     /// 读数的文字版，给读屏软件用
@@ -80,23 +82,31 @@ final class StatusBarCanvas: NSView {
 
     private struct Row {
         let label: String
-        let value: NSAttributedString
+        let valueText: String
+        let valueLine: CTLine
         let labelX: CGFloat
         let valueX: CGFloat
         let separatorX: CGFloat?
     }
 
-    /// 按文字记住的标签宽度
+    /// 静态标签的宽度与 CTLine 缓存（深浅外观变化时重建），避免每秒为不变的标签分配字符串和排版
     private var labelWidths: [String: CGFloat] = [:]
+    private var labelLinesNormal: [String: CTLine] = [:]
+    private var labelLinesWhite: [String: CTLine] = [:]
 
+    private var lastContent: StatusBarContent?
     private var rows: [Row] = []
+    private var iconSymbol = StatusIconStyle.bolt.symbolName
+    private var prefixText = ""
+    private var prefixLine: CTLine?
+    private var prefixX: CGFloat = 0
     private var sparkline: [SparkPoint] = []
     private var showsSparkline = false
     private var showsLabels = true
     private var iconColor = NSColor.tertiaryLabelColor
     private var stress: StressBadge?
     private var iconRect = CGRect.zero
-    private var badge: NSAttributedString?
+    private var badgeLine: CTLine?
     private var badgeRect = CGRect.zero
     private var sparkRect = CGRect.zero
     private var pulseTimer: Timer?
@@ -110,6 +120,10 @@ final class StatusBarCanvas: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        pulseTimer?.invalidate()
     }
 
     override var isOpaque: Bool { false }
@@ -139,6 +153,8 @@ final class StatusBarCanvas: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        // 外观切换时清空动态颜色标签缓存，让下次重绘按新外观解析 secondaryLabelColor
+        labelLinesNormal.removeAll(keepingCapacity: true)
         needsDisplay = true
     }
 
@@ -147,10 +163,16 @@ final class StatusBarCanvas: NSView {
     /// 把要显示的东西交过来。返回内容宽度有没有变
     @discardableResult
     func update(_ content: StatusBarContent) -> Bool {
+        if let last = lastContent, last == content {
+            return false
+        }
+        lastContent = content
         let oldWidth = width
         let parts = content.parts
         let stress = content.stress
         let showsSparkline = content.showsSparkline
+        iconSymbol = content.iconSymbol
+        prefixText = content.prefix
         iconColor = content.iconColor
         sparkline = content.sparkline
         self.showsSparkline = showsSparkline
@@ -166,7 +188,17 @@ final class StatusBarCanvas: NSView {
         iconRect = CGRect(x: x, y: (Self.height - Layout.icon) / 2, width: Layout.icon, height: Layout.icon)
         x += Layout.icon + Layout.iconGap
 
-        rows = []
+        if !prefixText.isEmpty {
+            let line = CTLineCreateWithAttributedString(attributed(prefixText, font: valueFont, color: .labelColor))
+            prefixLine = line
+            prefixX = x
+            x += CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + Layout.iconGap
+        } else {
+            prefixLine = nil
+            prefixX = 0
+        }
+
+        rows.removeAll(keepingCapacity: true)
         var previousGroup: StatusPart.Group?
         for part in parts {
             var separatorX: CGFloat?
@@ -176,30 +208,33 @@ final class StatusBarCanvas: NSView {
             }
             let labelX = x
             if showsLabels {
-                // 标签基本不变，量过的宽度按文字记住，不用每秒重排
                 let labelWidth = labelWidths[part.label] ?? {
-                    let width = attributed(part.label, font: labelFont, color: .secondaryLabelColor).size().width
-                    labelWidths[part.label] = width
-                    return width
+                    let line = CTLineCreateWithAttributedString(attributed(part.label, font: labelFont, color: .secondaryLabelColor))
+                    let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                    labelWidths[part.label] = w
+                    return w
                 }()
                 x += labelWidth + Layout.labelGap
             }
-            let value = attributed(part.value, font: valueFont, color: part.color)
+            let valueLine = CTLineCreateWithAttributedString(attributed(part.value, font: valueFont, color: part.color))
+            let valueWidth = CGFloat(CTLineGetTypographicBounds(valueLine, nil, nil, nil))
             let valueX = x
-            x += value.size().width + Layout.partGap
-            rows.append(Row(label: part.label, value: value, labelX: labelX, valueX: valueX, separatorX: separatorX))
+            x += valueWidth + Layout.partGap
+            rows.append(Row(label: part.label, valueText: part.value, valueLine: valueLine,
+                            labelX: labelX, valueX: valueX, separatorX: separatorX))
             previousGroup = part.group
         }
         // 后面还有计时或小曲线时，和最后一格读数之间留一格的间距
         if !parts.isEmpty, stress == nil, !showsSparkline { x -= Layout.partGap }
 
         if let stress {
-            let badge = attributed(stress.text, font: badgeFont, color: .systemRed)
-            self.badge = badge
-            badgeRect = CGRect(x: x + Layout.badgeGap, y: 0, width: badge.size().width, height: badge.size().height)
+            let line = CTLineCreateWithAttributedString(attributed(stress.text, font: badgeFont, color: .systemRed))
+            badgeLine = line
+            let badgeW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            badgeRect = CGRect(x: x + Layout.badgeGap, y: 0, width: badgeW, height: Self.height)
             x = badgeRect.maxX + Layout.partGap
         } else {
-            badge = nil
+            badgeLine = nil
             badgeRect = .zero
         }
 
@@ -219,6 +254,20 @@ final class StatusBarCanvas: NSView {
 
     private func attributed(_ text: String, font: NSFont, color: NSColor) -> NSAttributedString {
         NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+    }
+
+    private func cachedLabelLine(_ label: String, white: Bool) -> CTLine {
+        if white {
+            if let line = labelLinesWhite[label] { return line }
+            let line = CTLineCreateWithAttributedString(attributed(label, font: labelFont, color: .white))
+            labelLinesWhite[label] = line
+            return line
+        } else {
+            if let line = labelLinesNormal[label] { return line }
+            let line = CTLineCreateWithAttributedString(attributed(label, font: labelFont, color: .secondaryLabelColor))
+            labelLinesNormal[label] = line
+            return line
+        }
     }
 
     /// 一直烤（手动停止）时进度环一明一暗地闪，要靠定时器重画；其余时候每秒跟着读数重画一次就够
@@ -251,41 +300,58 @@ final class StatusBarCanvas: NSView {
         }
         drawIcon(dark: dark)
 
-        if let context = NSGraphicsContext.current?.cgContext {
-            // 深色外观下不做字体平滑，浅色的字描了边反而发糊
-            context.setShouldSmoothFonts(!dark)
-        }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        // 深色外观下不做字体平滑，浅色的字描了边反而发糊
+        context.setShouldSmoothFonts(!dark)
+
         // 浅色外观下按下时底色是深的，字换成白色才看得清
         let whiteText = highlighted && !dark
+        let base = baseline
+        if let prefixLine {
+            if whiteText {
+                TextLine.draw(attributed(prefixText, font: valueFont, color: .white), at: prefixX, baseline: base)
+            } else {
+                TextLine.drawLine(prefixLine, at: prefixX, baseline: base, in: context)
+            }
+        }
         for row in rows {
             if let x = row.separatorX {
                 NSColor.separatorColor.setFill()
                 NSRect(x: x, y: (Self.height - 12) / 2, width: 1, height: 12).fill()
             }
             if showsLabels {
-                TextLine.draw(attributed(row.label, font: labelFont, color: whiteText ? .white : .secondaryLabelColor),
-                              at: row.labelX, baseline: baseline)
+                TextLine.drawLine(cachedLabelLine(row.label, white: whiteText), at: row.labelX, baseline: base, in: context)
             }
-            TextLine.draw(whiteText ? attributed(row.value.string, font: valueFont, color: .white) : row.value,
-                          at: row.valueX, baseline: baseline)
+            if whiteText {
+                TextLine.draw(attributed(row.valueText, font: valueFont, color: .white), at: row.valueX, baseline: base)
+            } else {
+                TextLine.drawLine(row.valueLine, at: row.valueX, baseline: base, in: context)
+            }
         }
-        if let badge {
-            TextLine.draw(badge, at: badgeRect.minX, baseline: baseline)
+        if let badgeLine {
+            TextLine.drawLine(badgeLine, at: badgeRect.minX, baseline: base, in: context)
         }
         if showsSparkline {
             Sparkline.draw(sparkline, in: sparkRect)
         }
     }
 
-    /// 图标用的闪电符号，只建一次
-    private static let bolt = NSImage(systemSymbolName: "bolt.horizontal.fill", accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+    /// 按 SF Symbol 名缓存图标，避免每秒重新查图
+    private static var symbolCache: [String: NSImage] = [:]
+
+    private static func iconImage(named name: String) -> NSImage? {
+        if let cached = symbolCache[name] { return cached }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)) else { return nil }
+        symbolCache[name] = image
+        return image
+    }
 
     /// 左边的小图标：颜色跟着芯片负载走；烤机时外面加一圈进度环
     private func drawIcon(dark: Bool) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let color = highlighted && !dark ? NSColor.white : iconColor
-        if let symbol = Self.bolt {
+        if let symbol = Self.iconImage(named: iconSymbol) ?? Self.iconImage(named: StatusIconStyle.bolt.symbolName) {
             // 按原图的宽高比放进图标框，居中
             let scale = min(Layout.icon / max(symbol.size.width, 1), Layout.icon / max(symbol.size.height, 1))
             let size = CGSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
@@ -326,10 +392,14 @@ final class StatusBarCanvas: NSView {
 enum TextLine {
     static func draw(_ string: NSAttributedString, at x: CGFloat, baseline: CGFloat) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        drawLine(CTLineCreateWithAttributedString(string), at: x, baseline: baseline, in: context)
+    }
+
+    static func drawLine(_ line: CTLine, at x: CGFloat, baseline: CGFloat, in context: CGContext) {
         context.saveGState()
         context.textMatrix = .identity
         context.textPosition = CGPoint(x: x, y: baseline)
-        CTLineDraw(CTLineCreateWithAttributedString(string), context)
+        CTLineDraw(line, context)
         context.restoreGState()
     }
 }
@@ -337,6 +407,8 @@ enum TextLine {
 /// CPU（橙）/ GPU（绿）两条功率小曲线，线下面铺一层渐变，末端带一个亮点。
 /// 菜单栏和右键菜单顶上共用。调用前先把坐标系准备成原点在左下角。
 enum Sparkline {
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+
     static func draw(_ points: [SparkPoint], in rect: NSRect, lineWidth: CGFloat = 1.2) {
         guard let context = NSGraphicsContext.current?.cgContext, rect.width > 2, rect.height > 2 else { return }
         let top = max(8, points.map(\.cpu).max() ?? 0, points.map(\.gpu).max() ?? 0)
@@ -357,19 +429,20 @@ enum Sparkline {
         for (values, color) in [(points.map(\.cpu), NSColor.systemOrange), (points.map(\.gpu), NSColor.systemGreen)] where !values.isEmpty {
             let stroke = line(values)
             // 曲线下面的渐变
-            let area = stroke.mutableCopy() as! CGMutablePath
-            area.addLine(to: CGPoint(x: inner.maxX, y: inner.minY))
-            area.addLine(to: CGPoint(x: inner.minX, y: inner.minY))
-            area.closeSubpath()
-            context.saveGState()
-            context.addPath(area)
-            context.clip()
-            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                         colors: [color.withAlphaComponent(0.32).cgColor, color.withAlphaComponent(0).cgColor] as CFArray,
-                                         locations: [0, 1]) {
-                context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: rect.maxY), end: CGPoint(x: 0, y: rect.minY), options: [])
+            if let area = stroke.mutableCopy() {
+                area.addLine(to: CGPoint(x: inner.maxX, y: inner.minY))
+                area.addLine(to: CGPoint(x: inner.minX, y: inner.minY))
+                area.closeSubpath()
+                context.saveGState()
+                context.addPath(area)
+                context.clip()
+                if let gradient = CGGradient(colorsSpace: colorSpace,
+                                             colors: [color.withAlphaComponent(0.32).cgColor, color.withAlphaComponent(0).cgColor] as CFArray,
+                                             locations: [0, 1]) {
+                    context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: rect.maxY), end: CGPoint(x: 0, y: rect.minY), options: [])
+                }
+                context.restoreGState()
             }
-            context.restoreGState()
             context.addPath(stroke)
             context.setStrokeColor(color.cgColor)
             context.setLineWidth(lineWidth)
@@ -405,6 +478,10 @@ final class MenuHeaderView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    deinit {
+        stop()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
@@ -430,10 +507,25 @@ final class MenuHeaderView: NSView {
         let fresh = model.powerFresh
         let inset = bounds.insetBy(dx: 14, dy: 11)
         let valueBaseline = inset.maxY - 15 - valueFont.ascender
+
+        // 第 3 列优先展示整机功率；没有整机功率传感器的笔记本展示充电/电源功率
+        let thirdColumn: (String, String, NSColor)
+        if let sys = model.systemPower {
+            thirdColumn = ("整机", Fmt.watts(Int((sys * 1000).rounded())), .systemPurple)
+        } else if let batt = model.battery {
+            let text = batt.isExternalConnected
+                ? (batt.inputPower.map { Fmt.watts(Int(($0 * 1000).rounded())) } ?? "—")
+                : (batt.batteryPower.map(Fmt.signedWatts) ?? "—")
+            let color: NSColor = batt.isCharging ? .systemGreen : (batt.isExternalConnected ? .systemTeal : .systemOrange)
+            thirdColumn = (batt.menuBarLabel, text, color)
+        } else {
+            thirdColumn = ("整机", "—", .systemPurple)
+        }
+
         let columns: [(String, String, NSColor)] = [
             ("CPU", fresh ? Fmt.watts(model.power?.cpuMW ?? 0) : "—", .systemOrange),
             ("GPU", fresh ? Fmt.watts(model.power?.gpuMW ?? 0) : "—", .systemGreen),
-            ("整机", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .systemPurple),
+            thirdColumn,
         ]
         for (index, column) in columns.enumerated() {
             let x = inset.minX + CGFloat(index) * inset.width / CGFloat(columns.count)
@@ -447,13 +539,33 @@ final class MenuHeaderView: NSView {
                            height: inset.maxY - 36 - (inset.minY + 17))
         Sparkline.draw(zip(cpu, gpu).map { SparkPoint(cpu: $0.value, gpu: $1.value) }, in: chart, lineWidth: 1.4)
 
-        var notes = [model.stressRunning ? "烤机 " + Fmt.clock(model.stressElapsed) : nil,
-                     model.cpuTemp.map { "CPU " + Fmt.tempShort($0) },
-                     model.gpuTemp.map { "GPU " + Fmt.tempShort($0) },
-                     "内存 " + Fmt.bytesShort(model.mem.used),
-                     "↓ " + Fmt.rateShort(model.netIn), "↑ " + Fmt.rateShort(model.netOut)].compactMap { $0 }
-        if model.stressRunning, notes.count > 5 { notes.removeSubrange(5...) }
-        draw(notes.joined(separator: "   "), font: noteFont, color: .secondaryLabelColor, at: inset.minX, baseline: inset.minY + 2)
+        let chargeNote: String? = model.battery.map { batt in
+            if batt.isExternalConnected, let w = batt.inputPower {
+                return "\(batt.menuBarLabel) \(Fmt.wattsShort(Int((w * 1000).rounded())))·\(batt.percentage)%"
+            }
+            if let w = batt.batteryPower {
+                return "\(batt.menuBarLabel) \(Fmt.signedWattsShort(w))·\(batt.percentage)%"
+            }
+            return "电量 \(batt.percentage)%"
+        }
+        let candidates = [model.stressRunning ? "烤机 " + Fmt.clock(model.stressElapsed) : nil,
+                          chargeNote,
+                          model.cpuTemp.map { "CPU " + Fmt.tempShort($0) },
+                          model.gpuTemp.map { "GPU " + Fmt.tempShort($0) },
+                          "内存 " + Fmt.bytesShort(model.mem.used),
+                          "↓" + Fmt.rateShort(model.netIn)].compactMap { $0 }
+        // 按宽度逐项拼接，放不下就停止，避免最右侧被裁切
+        var fitted: [String] = []
+        for item in candidates {
+            let trial = (fitted + [item]).joined(separator: "  ")
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: trial, attributes: [.font: noteFont]))
+            if fitted.isEmpty || CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) <= inset.width {
+                fitted.append(item)
+            } else {
+                break
+            }
+        }
+        draw(fitted.joined(separator: "  "), font: noteFont, color: .secondaryLabelColor, at: inset.minX, baseline: inset.minY + 2)
     }
 
     private func draw(_ text: String, font: NSFont, color: NSColor, at x: CGFloat, baseline: CGFloat) {

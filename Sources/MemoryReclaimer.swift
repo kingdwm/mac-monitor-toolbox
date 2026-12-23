@@ -34,7 +34,7 @@ enum MemoryReclaimer {
         }
     }
 
-    /// 投递请求并等守护进程执行完；守护进程没在跑或 15 秒内没响应就返回 false
+    /// 投递请求并等守护进程执行完；守护进程没在跑或 15 秒内没响应就清理残留请求并返回 false
     private static func requestPurge() -> Bool {
         let request = Date()
         guard (try? "".write(toFile: requestPath, atomically: true, encoding: .utf8)) != nil else { return false }
@@ -46,6 +46,7 @@ enum MemoryReclaimer {
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
+        try? FileManager.default.removeItem(atPath: requestPath)
         return false
     }
 
@@ -74,8 +75,8 @@ enum MemoryCompactor {
 
     static func run() -> Outcome {
         var outcome = Outcome()
-        let pageSize = Int(MemoryReader.read().pageSize)
-        let cap = UInt64(Double(ProcessInfo.processInfo.physicalMemory) * capFraction)
+        let pageSize = Int(MemoryReader.pageSize)
+        let cap = UInt64(Double(MemoryReader.totalMemory) * capFraction)
         let baseline = MemoryReader.read()
         var blocks: [UnsafeMutableRawPointer] = []
         defer { blocks.forEach { munmap($0, chunkSize) } }

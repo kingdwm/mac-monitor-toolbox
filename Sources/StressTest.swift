@@ -3,7 +3,7 @@ import Metal
 import simd
 
 /// 一键烤机：所有 CPU 核心跑"向量乘加 + 内存流式读写"的混合负载，GPU 同时跑计算着色器，两边一起跑满。
-/// 负载都在后台线程里，每隔几毫秒看一次停止标志。
+/// 负载都在后台线程里，每隔几毫秒看一次运行代号（runID），快速停启也不会残留旧线程。
 final class StressTest {
     enum StopReason: String {
         case manual = "手动停止"
@@ -25,7 +25,6 @@ final class StressTest {
     }
 
     /// 温度达到这个值并持续几秒就自动停（由 MonitorModel 每秒检查）。
-    /// 实测这台 Mac Studio 满载时核心传感器稳定在 88~95 °C、系统热压力仍是 Nominal，所以线画在 105 °C，只防异常情况。
     static let temperatureLimit: Double = 105
     /// CPU 线程数：每个逻辑核心一个
     static let cpuThreads = max(1, ProcessInfo.processInfo.activeProcessorCount)
@@ -33,16 +32,30 @@ final class StressTest {
     private static let bufferBytes = 16 << 20
 
     private let lock = NSLock()
-    private var stopped = false
+    /// 当前活跃的烤机代号；0 表示已停止。每次 start 递增，防止快速 stop + start 让旧线程漏停叠加运行
+    private var activeRunID: UInt64 = 0
+    private var nextRunID: UInt64 = 1
     /// 各线程把算出来的数累加到这里，编译器就不能把负载判定为无用
     private var sink: Double = 0
-    /// GPU 不可用（没有 Metal 设备或着色器编译失败）时只有 CPU 在跑
-    private(set) var gpuAvailable = true
+    private var _gpuAvailable = true
 
-    private var isStopped: Bool {
+    /// GPU 不可用（没有 Metal 设备或着色器编译失败）时只有 CPU 在跑
+    var gpuAvailable: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return stopped
+        return _gpuAvailable
+    }
+
+    private func setGPUAvailable(_ available: Bool) {
+        lock.lock()
+        _gpuAvailable = available
+        lock.unlock()
+    }
+
+    private func isRunning(_ runID: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeRunID == runID
     }
 
     private func addSink(_ value: Double) {
@@ -51,19 +64,23 @@ final class StressTest {
         lock.unlock()
     }
 
-    /// 开始负载。停止标志先清掉；上一次的线程如果还没退完，也只会再跑几毫秒。
+    /// 开始负载。分配新的 runID，旧代号的线程自然退出。
     func start() {
         lock.lock()
-        stopped = false
+        let runID = nextRunID
+        nextRunID &+= 1
+        if nextRunID == 0 { nextRunID = 1 }
+        activeRunID = runID
         lock.unlock()
+
         for index in 0..<StressTest.cpuThreads {
-            let thread = Thread { [weak self] in self?.burnCPU(seed: Float(index)) }
+            let thread = Thread { [weak self] in self?.burnCPU(seed: Float(index), runID: runID) }
             thread.name = "com.damowangking.powerbar.burn.cpu"
             // 比界面的优先级低一级，烤机时主窗口还能操作
             thread.qualityOfService = .userInitiated
             thread.start()
         }
-        let gpu = Thread { [weak self] in self?.burnGPU() }
+        let gpu = Thread { [weak self] in self?.burnGPU(runID: runID) }
         gpu.name = "com.damowangking.powerbar.burn.gpu"
         gpu.qualityOfService = .userInitiated
         gpu.start()
@@ -71,13 +88,13 @@ final class StressTest {
 
     func stop() {
         lock.lock()
-        stopped = true
+        activeRunID = 0
         lock.unlock()
     }
 
     // MARK: - CPU
 
-    private func burnCPU(seed: Float) {
+    private func burnCPU(seed: Float, runID: UInt64) {
         let count = StressTest.bufferBytes / MemoryLayout<SIMD4<Float>>.stride
         let buffer = UnsafeMutablePointer<SIMD4<Float>>.allocate(capacity: count)
         buffer.initialize(repeating: .zero, count: count)
@@ -96,7 +113,7 @@ final class StressTest {
         var d = SIMD4<Float>(repeating: 0.4)
         var local: Double = 0
 
-        while !isStopped {
+        while isRunning(runID) {
             // 向量乘加：四条互不依赖的链，占满浮点流水线
             for _ in 0..<6000 {
                 a = a * factor + increment
@@ -140,7 +157,7 @@ final class StressTest {
     }
     """
 
-    private func burnGPU() {
+    private func burnGPU(runID: UInt64) {
         autoreleasepool {
             guard let device = MTLCreateSystemDefaultDevice(),
                   let queue = device.makeCommandQueue(),
@@ -148,11 +165,11 @@ final class StressTest {
                   let function = library.makeFunction(name: "burn"),
                   let pipeline = try? device.makeComputePipelineState(function: function),
                   let output = device.makeBuffer(length: 4096 * 4, options: .storageModeShared) else {
-                gpuAvailable = false
+                setGPUAvailable(false)
                 return
             }
             let threads = pipeline.maxTotalThreadsPerThreadgroup
-            while !isStopped {
+            while isRunning(runID) {
                 autoreleasepool {
                     guard let command = queue.makeCommandBuffer(),
                           let encoder = command.makeComputeCommandEncoder() else { return }

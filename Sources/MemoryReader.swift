@@ -1,6 +1,6 @@
 import Foundation
 
-struct MemoryInfo {
+struct MemoryInfo: Equatable {
     var total: UInt64 = 0
     var free: UInt64 = 0
     var active: UInt64 = 0
@@ -37,32 +37,40 @@ struct MemoryInfo {
 
 /// 通过 Mach host_statistics64 读取物理内存分页统计（活动监视器同源）。
 enum MemoryReader {
-    static func read() -> MemoryInfo {
-        var info = MemoryInfo()
-        info.total = ProcessInfo.processInfo.physicalMemory
-
+    /// 物理内存总量和页大小在本次开机期间恒定，只查一次
+    static let totalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    static let pageSize: UInt64 = {
         var pageSize: Int32 = 16384
         var size = MemoryLayout<Int32>.size
         sysctlbyname("hw.pagesize", &pageSize, &size, nil, 0)
-        info.pageSize = UInt64(pageSize)
+        return UInt64(max(4096, pageSize))
+    }()
+    private static let hostPort: mach_port_t = mach_host_self()
+
+    static func read() -> MemoryInfo {
+        var info = MemoryInfo()
+        info.total = totalMemory
+        info.pageSize = pageSize
 
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<natural_t>.size)
         let result: kern_return_t = withUnsafeMutablePointer(to: &stats) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { integers in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, integers, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, integers, &count)
             }
         }
         guard result == KERN_SUCCESS else { return info }
 
-        let page = info.pageSize
+        let page = pageSize
+        // 与活动监视器保持完全一致：App 内存 = 匿名页 − 可清除页，缓存文件 = 文件页 + 可清除页
+        let purgeable = min(UInt64(stats.internal_page_count), UInt64(stats.purgeable_count))
         info.free = UInt64(stats.free_count) * page
         info.active = UInt64(stats.active_count) * page
         info.inactive = UInt64(stats.inactive_count) * page
         info.wired = UInt64(stats.wire_count) * page
         info.compressed = UInt64(stats.compressor_page_count) * page
-        info.anonymous = UInt64(stats.internal_page_count) * page
-        info.fileBacked = UInt64(stats.external_page_count) * page
+        info.anonymous = (UInt64(stats.internal_page_count) - purgeable) * page
+        info.fileBacked = (UInt64(stats.external_page_count) + purgeable) * page
         info.swapouts = UInt64(stats.swapouts)
 
         var swap = xsw_usage()

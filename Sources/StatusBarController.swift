@@ -107,6 +107,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private var hud: NSPanel?
     private var cancellables = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     /// 打开面板、右键菜单或主窗口之前，前台是哪个 App；关掉之后把前台还给它
     var appToRestore: NSRunningApplication?
     /// 正在显示的右键菜单（显示期间要留着它，才能在它关闭时做收尾）
@@ -142,7 +143,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         canvas.onRightClick = { [weak self] in self?.showContextMenu() }
 
         popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState,
-                                                                                  updater: .shared) { [weak self] in
+                                                                                  updater: .shared, theme: .shared) { [weak self] in
             self?.showDashboard()
         })
         popover.behavior = .transient
@@ -153,10 +154,18 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         model.objectWillChange
             .sink { [weak self] _ in self?.scheduleRender() }
             .store(in: &cancellables)
+        ThemeStore.shared.objectWillChange
+            .sink { [weak self] _ in self?.scheduleRender() }
+            .store(in: &cancellables)
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            // 菜单栏显示哪些项变了：从头试一遍完整的样子，放不下会在接下来的一两秒里自动再收
-            if statusSignature != Self.signature() { setLevel(0) }
+            // 菜单栏显示哪些项变了：清空各应用记忆档位，从头试一遍完整的样子，放不下会在接下来的一两秒里自动再收
+            let currentSignature = Self.signature()
+            if statusSignature != currentSignature {
+                statusSignature = currentSignature
+                fittingLevel.removeAll()
+                setLevel(0)
+            }
             // 这里不直接重画：重画时可能要往设置里记东西，那会再发一次这个通知；挪到下一轮 run loop 再画就不会套在一起
             scheduleRender()
             syncHUD()
@@ -170,13 +179,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
                 scheduleAdapt()
             }
         })
-        // 换了分辨率、插拔显示器、菜单栏挪到别的屏幕：能放多宽变了，从头试
+        // 换了分辨率、插拔显示器、菜单栏挪到别的屏幕：能放多宽变了，清空记忆并从头试
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.fittingLevel.removeAll()
             self?.setLevel(0)
             self?.scheduleAdapt()
         })
-        // 切到别的程序时菜单的长短变了：那个程序下记着放得下的更宽一档就放开回去，放不下会在下一秒自动收
-        observers.append(NotificationCenter.default.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+        // 切到别的程序时菜单的长短变了：注意此通知由 NSWorkspace.shared.notificationCenter 发出，而非 NotificationCenter.default
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
             if let remembered = fittingLevel[app.bundleIdentifier ?? ""], remembered < level {
@@ -187,6 +197,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
         render()
         syncHUD()
+    }
+
+    deinit {
+        adaptTimer?.invalidate()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
     }
 
     // MARK: - 主窗口
@@ -258,8 +274,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             ? StressBadge(progress: model.stressDuration.map { min(1, model.stressElapsed / $0) }, text: Fmt.clock(model.stressElapsed))
             : nil
         let summary = parts.map { "\($0.label) \($0.value)" }.joined(separator: "，")
-        return StatusBarContent(parts: parts, iconColor: Self.loadColor(smoothedLoad, fresh: model.powerFresh), sparkline: sparkline,
-                                showsSparkline: showsSparkline, showsLabels: level < 2, stress: stress,
+        let theme = ThemeStore.shared
+        return StatusBarContent(parts: parts, iconSymbol: theme.statusIcon.symbolName, prefix: theme.statusPrefix,
+                                iconColor: Self.loadColor(smoothedLoad, fresh: model.powerFresh), sparkline: sparkline,
+                                showsSparkline: showsSparkline, showsLabels: level < 2 && !theme.statusForceCompact, stress: stress,
                                 summary: summary.isEmpty ? "PowerBar" : summary)
     }
 
@@ -279,10 +297,14 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         hiddenByUserKeys.contains { (UserDefaults.standard.object(forKey: $0) as? Bool) == false }
     }
 
-    /// 菜单栏显示哪些项的记号（外加这个菜单栏项有没有被设成隐藏）
+    /// 菜单栏显示哪些项的记号（外加图标/前缀/紧凑模式与隐藏状态）
     private static func signature() -> String {
-        Metric.allCases.map { Settings.statusEnabled($0) ? "1" : "0" }.joined() + (Settings.statusSparkline ? "s" : "-")
+        let theme = ThemeStore.shared
+        return Metric.allCases.map { Settings.statusEnabled($0) ? "1" : "0" }.joined()
+            + (Settings.statusSparkline ? "s" : "-")
             + (hiddenByUser ? "h" : "v")
+            + (theme.statusForceCompact ? "c" : "f")
+            + "|\(theme.statusIcon.rawValue)|\(theme.statusPrefix)"
     }
 
     /// 这一档的说明；完整显示时为 nil
@@ -323,7 +345,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     /// "自动隐藏菜单栏"是把菜单栏挪到屏幕上方，方向相反，不会当成放不下（这一条没有实测过）。
     /// 系统给的 statusItem.isVisible 和 window.isVisible 这时都还是 1，不能用
     private func adapt() {
-        guard let window = canvas.window, let screen = NSScreen.main else { return }
+        // 优先取状态栏窗口所在的屏幕，防止上下排列多显示器时误拿焦点窗口的 NSScreen.main 误判越界
+        guard let window = canvas.window, let screen = window.screen ?? NSScreen.main else { return }
         if window.frame.height >= 20, window.frame.maxY <= screen.frame.minY {
             if level < maxLevel {
                 // 先把定时器挂上再换档：换档会重画，重画时这里会被再调一次，排完之前不能连着换
@@ -411,7 +434,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private static func blend(_ from: NSColor, _ to: NSColor, _ t: Double) -> NSColor {
-        guard let a = from.usingColorSpace(.deviceRGB), let b = to.usingColorSpace(.deviceRGB) else { return to }
+        guard let a = from.usingColorSpace(.sRGB), let b = to.usingColorSpace(.sRGB) else { return to }
         return NSColor(srgbRed: a.redComponent + (b.redComponent - a.redComponent) * t,
                        green: a.greenComponent + (b.greenComponent - a.greenComponent) * t,
                        blue: a.blueComponent + (b.blueComponent - a.blueComponent) * t, alpha: 1)
@@ -435,13 +458,30 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         case .ssdTemp:
             return StatusPart(label: "硬盘", value: model.ssdTemp.map(Fmt.tempShort) ?? missing, color: .labelColor, group: .temperature)
         case .systemPower:
-            return StatusPart(label: "整机", value: model.systemPower.map { Fmt.wattsShort(Int($0 * 1000)) } ?? missing,
+            return StatusPart(label: "整机", value: model.systemPower.map { Fmt.wattsShort(Int(($0 * 1000).rounded())) } ?? missing,
                               color: .systemPurple, group: .system)
+        case .chargePower:
+            guard let batt = model.battery else {
+                return StatusPart(label: "充电", value: missing, color: .secondaryLabelColor, group: .battery)
+            }
+            let text: String
+            if batt.isExternalConnected {
+                text = batt.inputPower.map { Fmt.wattsShort(Int(($0 * 1000).rounded())) } ?? missing
+            } else {
+                text = batt.batteryPower.map(Fmt.signedWattsShort) ?? missing
+            }
+            return StatusPart(label: batt.menuBarLabel, value: text, color: chargeNSColor(batt), group: .battery)
         case .memory:
             return StatusPart(label: "内存", value: Fmt.bytesShort(model.mem.used), color: .systemBlue, group: .memory)
         case .network:
             return StatusPart(label: "网络", value: "↓" + Fmt.rateShort(model.netIn) + " ↑" + Fmt.rateShort(model.netOut), color: .labelColor, group: .network)
         }
+    }
+
+    private func chargeNSColor(_ batt: BatteryInfo) -> NSColor {
+        if batt.isCharging { return .systemGreen }
+        if batt.isExternalConnected { return .systemTeal }
+        return batt.percentage <= 15 ? .systemRed : .systemOrange
     }
 
     /// 菜单栏里温度文字的颜色：正常黑、偏热橙、过热红；读不到时是浅灰
@@ -466,6 +506,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     private func showPopover() {
         rememberFrontmostApp()
+        model.beginDetailObservation()
         fitPopover(force: true)
         canvas.highlighted = true
         panelState.prepareToShow()
@@ -477,6 +518,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     func popoverDidClose(_ notification: Notification) {
         canvas.highlighted = false
         panelState.shown = false
+        model.endDetailObservation()
         restoreActivation()
     }
 
@@ -672,7 +714,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
-        panel.contentView = NSHostingView(rootView: HUDView(model: model, settings: settings))
+        panel.contentView = NSHostingView(rootView: HUDView(model: model, settings: settings, theme: .shared))
         return panel
     }
 
@@ -770,7 +812,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             }
             print("提示条诊断：" + report.summary)
         }
-        write(render(DashboardContent(model: model, settings: settings, updater: .shared, installState: installState, chartRange: .constant(120))
+        write(render(DashboardContent(model: model, settings: settings, updater: .shared, theme: .shared, installState: installState, chartRange: .constant(120))
                         .frame(width: 1000)
                         .background(background),
                     width: 1000, height: nil), to: base + ".png")
@@ -779,13 +821,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             panelState.tab = tab
             panelState.prepareToShow()
             panelState.appeared = true
-            write(render(PopoverView(model: model, settings: settings, state: panelState, updater: .shared, onOpenDashboard: {})
+            write(render(PopoverView(model: model, settings: settings, state: panelState, updater: .shared, theme: .shared, onOpenDashboard: {})
                             .frame(width: 380)
                             .background(background),
                         width: 380, height: nil), to: base + "-popover" + (tab == .monitor ? "" : "-settings") + ".png")
         }
         panelState.tab = .monitor
-        write(render(HUDView(model: model, settings: settings)
+        write(render(HUDView(model: model, settings: settings, theme: .shared)
                         .padding(12)
                         .background(background),
                     width: 274, height: nil), to: base + "-hud.png")
@@ -804,7 +846,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             "内存 \(model.memoryTemp.map { String(format: "%.1f", $0) } ?? "-")",
             "硬盘 \(model.ssdTemp.map { String(format: "%.1f", $0) } ?? "-")",
         ].joined(separator: " | "))
-        print("fans \(model.fans) rpm, systemPower \(model.systemPower.map { String(format: "%.2f W", $0) } ?? "-"), stress running=\(model.stressRunning) elapsed=\(String(format: "%.0f", model.stressElapsed))s")
+        print("fans \(model.fans) rpm, systemPower \(model.systemPower.map { String(format: "%.2f W", $0) } ?? "-"), battery \(model.battery.map { "\($0.stateText) \($0.percentage)% in=\($0.inputPower.map { String(format: "%.2fW", $0) } ?? "-") batt=\($0.batteryPower.map { String(format: "%.2fW", $0) } ?? "-")" } ?? "-"), stress running=\(model.stressRunning) elapsed=\(String(format: "%.0f", model.stressElapsed))s")
         print("status 宽 \(Int(canvas.width))：\"\(canvas.summary)\"")
     }
 

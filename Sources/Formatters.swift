@@ -1,20 +1,46 @@
 import Foundation
 
 enum Fmt {
-    /// 菜单栏用的紧凑功率：104W / 4.83W / 0.17W
+    /// 菜单栏用的紧凑功率：104W / 12.5W / 4.83W / -12.3W
     static func wattsShort(_ mw: Int) -> String {
         let w = Double(mw) / 1000
-        if w >= 100 { return String(format: "%.0fW", w) }
-        if w >= 10 { return String(format: "%.1fW", w) }
+        let a = abs(w)
+        if a >= 100 { return String(format: "%.0fW", w) }
+        if a >= 10 { return String(format: "%.1fW", w) }
         return String(format: "%.2fW", w)
     }
 
-    /// 面板/悬浮窗用的功率：104.4 W
+    /// 面板/悬浮窗用的功率：104 W / 12.5 W / 4.83 W / -12.3 W
     static func watts(_ mw: Int) -> String {
         let w = Double(mw) / 1000
-        if w >= 100 { return String(format: "%.0f W", w) }
-        if w >= 10 { return String(format: "%.1f W", w) }
+        let a = abs(w)
+        if a >= 100 { return String(format: "%.0f W", w) }
+        if a >= 10 { return String(format: "%.1f W", w) }
         return String(format: "%.2f W", w)
+    }
+
+    /// 带正负号的功率（电池充放电用）：+42.1 W / -11.2 W / 0.00 W
+    static func signedWatts(_ wattsValue: Double) -> String {
+        let mw = Int((wattsValue * 1000).rounded())
+        if mw > 0 { return "+" + watts(mw) }
+        return watts(mw)
+    }
+
+    /// 带正负号的紧凑功率（菜单栏用）：+42.1W / -11.2W / 0.00W
+    static func signedWattsShort(_ wattsValue: Double) -> String {
+        let mw = Int((wattsValue * 1000).rounded())
+        if mw > 0 { return "+" + wattsShort(mw) }
+        return wattsShort(mw)
+    }
+
+    /// 电压：19.8 V
+    static func voltage(_ volts: Double) -> String {
+        String(format: "%.2f V", volts)
+    }
+
+    /// 电流：2.15 A
+    static func current(_ amps: Double) -> String {
+        String(format: "%.2f A", amps)
     }
 
     /// 菜单栏用的紧凑频率：4.38GHz / 338MHz
@@ -37,10 +63,10 @@ enum Fmt {
         String(format: "%.1f °C", celsius)
     }
 
-    /// 温度高低的档位：正常 / 偏热 / 过热，用来给文字换颜色
+    /// 温度高低的档位：正常 / 偏热 / 过热（支持用户 DIY 自定义阈值）
     static func heat(_ celsius: Double) -> Heat {
-        if celsius >= 90 { return .critical }
-        if celsius >= 70 { return .warm }
+        if celsius >= ThemeStore.shared.criticalTemp { return .critical }
+        if celsius >= ThemeStore.shared.warmTemp { return .warm }
         return .normal
     }
 
@@ -56,6 +82,16 @@ enum Fmt {
         let hours = minutes / 60
         if hours > 0 { return "\(hours) 小时" + (minutes % 60 > 0 ? " \(minutes % 60) 分钟" : "") }
         return "\(minutes) 分钟"
+    }
+
+    /// 电池剩余时间（分钟）：42 分钟 / 2 小时 15 分钟
+    static func minutes(_ totalMinutes: Int) -> String {
+        let hours = totalMinutes / 60
+        let rem = totalMinutes % 60
+        if hours > 0 {
+            return rem > 0 ? "\(hours) 小时 \(rem) 分钟" : "\(hours) 小时"
+        }
+        return "\(rem) 分钟"
     }
 
     /// 计时：0:42 / 12:05

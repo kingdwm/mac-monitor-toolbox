@@ -7,11 +7,26 @@ final class DashboardController: NSObject, NSWindowDelegate {
     private let model: MonitorModel
     private let settings: SettingsStore
     private var window: NSWindow?
+    private var debugObservers: [NSObjectProtocol] = []
+    private var observingDetails = false
 
     init(model: MonitorModel, settings: SettingsStore) {
         self.model = model
         self.settings = settings
         super.init()
+    }
+
+    deinit {
+        if observingDetails {
+            observingDetails = false
+            model.endDetailObservation()
+        }
+        removeDebugObservers()
+    }
+
+    private func removeDebugObservers() {
+        debugObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        debugObservers.removeAll()
     }
 
     var isVisible: Bool { window?.isVisible ?? false }
@@ -25,6 +40,10 @@ final class DashboardController: NSObject, NSWindowDelegate {
 
     func show() {
         if window == nil { window = makeWindow() }
+        if !observingDetails {
+            observingDetails = true
+            model.beginDetailObservation()
+        }
         if appToRestore == nil,
            let front = NSWorkspace.shared.frontmostApplication,
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -57,7 +76,7 @@ final class DashboardController: NSObject, NSWindowDelegate {
         // 不让系统代为恢复这个窗口（位置自己记着），免得上次没正常退出时启动被"要不要恢复窗口"的对话框挡住
         window.isRestorable = false
         window.delegate = self
-        let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings, updater: .shared))
+        let hosting = NSHostingView(rootView: DashboardView(model: model, settings: settings, updater: .shared, theme: .shared))
         // 不让内容的最小/最大/理想尺寸传给窗口层：窗口的最小尺寸上面已经定了，而且内容每秒都在变，
         // 传的话 AppKit 每次都要把整棵内容重新量一遍尺寸，白费 CPU
         hosting.sizingOptions = []
@@ -89,11 +108,13 @@ final class DashboardController: NSObject, NSWindowDelegate {
                               (NSWindow.didChangeScreenNotification, "换屏幕"),
                               (NSWindow.didExposeNotification, "露出"),
                               (NSWindow.didMiniaturizeNotification, "最小化")] {
-            center.addObserver(forName: name, object: window, queue: .main) { _ in log(event) }
+            debugObservers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak window] _ in
+                if window != nil { log(event) }
+            })
         }
-        center.addObserver(forName: NSApplication.didChangeOcclusionStateNotification, object: nil, queue: .main) { _ in
-            log("App occlusion 变化")
-        }
+        debugObservers.append(center.addObserver(forName: NSApplication.didChangeOcclusionStateNotification, object: nil, queue: .main) { [weak window] _ in
+            if window != nil { log("App occlusion 变化") }
+        })
         log("创建")
     }
 
@@ -103,9 +124,16 @@ final class DashboardController: NSObject, NSWindowDelegate {
             StatusBarController.yieldActivation(to: app)
         }
         appToRestore = nil
-        // 关掉就把窗口释放掉，避免图表在后台继续每秒重绘
+        if observingDetails {
+            observingDetails = false
+            model.endDetailObservation()
+        }
+        // 关掉就把窗口和调试监听器释放掉，避免图表在后台继续每秒重绘或内存泄漏
         DispatchQueue.main.async {
-            if self.window?.isVisible != true { self.window = nil }
+            if self.window?.isVisible != true {
+                self.removeDebugObservers()
+                self.window = nil
+            }
         }
     }
 }

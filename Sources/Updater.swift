@@ -88,9 +88,8 @@ final class Updater: NSObject, ObservableObject {
     @Published private(set) var phase: Phase = .idle
     /// 上次问 GitHub 的时间（问没问成都算）
     @Published private(set) var lastChecked: Date?
-
     /// 这次运行里点过"以后再说"的版本：主窗口和面板里不再提示，右键菜单里还留着
-    private var dismissed: Set<String> = []
+    @Published private var dismissed: Set<String> = []
     /// 最近一次查到的新版本。下载失败、被取消以后 phase 不再是 .available，重试和取消时用它
     private(set) var lastRelease: Release?
     private var checking = false
@@ -163,17 +162,28 @@ final class Updater: NSObject, ObservableObject {
         dismissed.insert(release.tag)
     }
 
+    private static let todayFormatter: DateFormatter = {
+        let format = DateFormatter()
+        format.dateFormat = "今天 HH:mm"
+        return format
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let format = DateFormatter()
+        format.dateFormat = "M 月 d 日 HH:mm"
+        return format
+    }()
+
     /// 设置卡片和主窗口底部显示的一行：上次什么时候查的，结果是什么
     var statusLine: String {
         var parts: [String] = []
         if let lastChecked {
-            let format = DateFormatter()
-            format.dateFormat = Calendar.current.isDateInToday(lastChecked) ? "今天 HH:mm" : "M 月 d 日 HH:mm"
+            let format = Calendar.current.isDateInToday(lastChecked) ? Self.todayFormatter : Self.dateFormatter
             parts.append("上次检查：\(format.string(from: lastChecked))")
         }
         switch phase {
         case .checking: parts.append("正在检查…")
-        case .upToDate(let tag): parts.append("已是最新版本")
+        case .upToDate: parts.append("已是最新版本")
         case .available(let release): parts.append("有新版本 \(release.tag)")
         default: break
         }
@@ -185,14 +195,16 @@ final class Updater: NSObject, ObservableObject {
     /// 启动一会儿后查一次，之后每隔几小时再查。没联网、连不上 GitHub 都不出声
     func startAutomaticChecks() {
         guard timer == nil, !RenderMode.isActive else { return }
+        // 即使启动时关着自动检查也把 6 小时定时器挂上（每次回调再看开关），后续打开开关也能生效
+        let timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
+            guard let self, Settings.checkUpdates else { return }
+            self.check(manual: false)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
             guard let self, Settings.checkUpdates else { return }
             self.check(manual: false)
-            self.timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
-                guard let self, Settings.checkUpdates else { return }
-                self.check(manual: false)
-            }
-            RunLoop.main.add(self.timer!, forMode: .common)
         }
     }
 
@@ -307,25 +319,37 @@ final class Updater: NSObject, ObservableObject {
         return outcome
     }
 
-    /// 按标签号取一个发布版本（--install-update v0.5.3 用；标签先核对过写法才放进地址里）
+    /// 按标签号取一个发布版本（--install-update [标签] 用；不传标签时取最新发布版本）
     func fetch(tag: String?) -> Result<Release, UpdateError> {
-        guard let tag, let numbers = Self.parseVersion(tag) else { return .failure(.badData) }
-        let url = URL(string: "https://api.github.com/repos/\(AppInfo.repository)/releases/tags/\(tag)")!
+        let url: URL
+        if let tag {
+            guard Self.parseVersion(tag) != nil else { return .failure(.badData) }
+            guard let tagURL = URL(string: "https://api.github.com/repos/\(AppInfo.repository)/releases/tags/\(tag)") else { return .failure(.badData) }
+            url = tagURL
+        } else {
+            url = Self.latestURL
+        }
         var result: Result<Release, UpdateError> = .failure(.badData)
         let semaphore = DispatchSemaphore(value: 0)
-        Self.apiSession.dataTask(with: URLRequest(url: url, timeoutInterval: 15)) { data, response, error in
+        Self.apiSession.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)) { data, response, error in
             defer { semaphore.signal() }
             if let error {
                 result = .failure(.network(error.localizedDescription))
             } else if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                result = .failure(.http(http.statusCode))
+                result = .failure(http.statusCode == 403 || http.statusCode == 429 ? .rateLimited : .http(http.statusCode))
             } else if let data, let json = try? JSONDecoder().decode(ReleaseJSON.self, from: data),
-                      json.tag_name == tag, let page = URL(string: json.html_url), Hosts.isAllowed(page) {
+                      let numbers = Self.parseVersion(json.tag_name),
+                      (tag == nil || json.tag_name == tag),
+                      let page = URL(string: json.html_url), Hosts.isAllowed(page),
+                      page.path.hasPrefix("/\(AppInfo.repository)/releases/") {
+                var asset: Release.Asset?
                 for item in json.assets where item.name == "PowerBar.dmg" {
-                    guard let download = URL(string: item.browser_download_url), Hosts.isAllowed(download) else { continue }
-                    result = .success(Release(tag: tag, numbers: numbers, name: json.name ?? tag, notes: json.body ?? "", page: page,
-                                              asset: Release.Asset(name: item.name, url: download, size: item.size, digest: item.digest)))
+                    guard let download = URL(string: item.browser_download_url), Hosts.isAllowed(download),
+                          download.path == "/\(AppInfo.repository)/releases/download/\(json.tag_name)/PowerBar.dmg" else { continue }
+                    asset = Release.Asset(name: item.name, url: download, size: item.size, digest: item.digest)
                 }
+                result = .success(Release(tag: json.tag_name, numbers: numbers, name: json.name ?? json.tag_name,
+                                          notes: json.body ?? "", page: page, asset: asset))
             }
         }.resume()
         semaphore.wait()
@@ -339,7 +363,8 @@ final class Updater: NSObject, ObservableObject {
               let pageString = dict["page"] as? String, let page = URL(string: pageString), Hosts.isAllowed(page) else { return nil }
         var asset: Release.Asset?
         if let urlString = dict["url"] as? String, let url = URL(string: urlString), Hosts.isAllowed(url) {
-            asset = Release.Asset(name: "PowerBar.dmg", url: url, size: dict["size"] as? Int ?? 0, digest: dict["digest"] as? String)
+            let storedDigest = (dict["digest"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            asset = Release.Asset(name: "PowerBar.dmg", url: url, size: dict["size"] as? Int ?? 0, digest: storedDigest)
         }
         return Release(tag: tag, numbers: numbers, name: dict["name"] as? String ?? tag, notes: dict["notes"] as? String ?? "",
                        page: page, asset: asset)
@@ -354,7 +379,9 @@ final class Updater: NSObject, ObservableObject {
         if let asset = release.asset {
             dict["url"] = asset.url.absoluteString
             dict["size"] = asset.size
-            dict["digest"] = asset.digest ?? ""
+            if let digest = asset.digest, !digest.isEmpty {
+                dict["digest"] = digest
+            }
         }
         UserDefaults.standard.set(dict, forKey: Self.releaseKey)
     }
@@ -456,7 +483,7 @@ final class Updater: NSObject, ObservableObject {
         if asset.size > 0, let size = attributes[.size] as? Int, size != asset.size {
             throw UpdateError.digestMismatch
         }
-        if let digest = asset.digest {
+        if let digest = asset.digest, !digest.isEmpty {
             let data = try Data(contentsOf: package, options: .mappedIfSafe)
             let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             guard digest == "sha256:" + hash else { throw UpdateError.digestMismatch }
@@ -470,7 +497,7 @@ final class Updater: NSObject, ObservableObject {
         try fileManager.createDirectory(at: mount, withIntermediateDirectories: true)
         let attach = run("/usr/bin/hdiutil", ["attach", package.path, "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mount.path])
         guard attach.status == 0 else { throw UpdateError.mountFailed(attach.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        defer { run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+        defer { _ = run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
         let source = mount.appendingPathComponent("PowerBar.app", isDirectory: true)
         guard let info = Bundle(url: source)?.infoDictionary,
               info["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier,
