@@ -146,20 +146,24 @@ private struct PowerCard: View {
 
     var body: some View {
         Card(title: "功率与频率") {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+            // 第一行是芯片里的三块和它们的合计；第二行开头两个是"芯片合计 + 其他功率 = 整机功率"
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 tile("CPU 功率", model.cpuMW.map(Fmt.watts) ?? "—", .orange)
                 tile("GPU 功率", model.gpuMW.map(Fmt.watts) ?? "—", .green)
+                tile("ANE 功率", model.powerFresh ? Fmt.watts(model.power?.aneMW ?? 0) : "—", .purple)
+                tile("芯片合计", model.chipMW.map(Fmt.watts) ?? "—", .primary)
+                    .help("CPU + GPU + ANE 的功耗，也就是芯片这一部分的合计")
                 // 整机功率只有台式机的 SMC 里才有
                 if model.systemPower != nil {
+                    tile("其他功率", model.otherPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .gray)
+                        .help("整机功率减去 CPU、GPU、ANE：内存、硬盘、风扇和芯片其余部分的功耗")
                     tile("整机功率", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .purple)
-                        .help("整机功率：机器内部传感器报的整个机器的功耗，包含芯片以外的部分")
+                        .help("机器内部传感器报的整个机器的功耗。芯片合计 + 其他功率 = 整机功率；它不是插座上的市电功率")
                 }
                 tile("CPU 频率", model.cpuMHz.map(Fmt.freq) ?? "—", .orange)
                 tile("GPU 频率", model.gpuMHz.map(Fmt.freq) ?? "—", .green)
-                tile("ANE 功率", model.powerFresh ? Fmt.watts(model.power?.aneMW ?? 0) : "—", .purple)
             }
             HStack(spacing: 16) {
-                fact("合计", model.powerFresh ? Fmt.watts(model.power?.combinedMW ?? 0) : "—")
                 fact("热压力", model.power?.thermal ?? "—")
                 fact("GPU 活跃", model.powerFresh ? "\(Int((model.power?.gpuActive ?? 0).rounded()))%" : "—")
             }

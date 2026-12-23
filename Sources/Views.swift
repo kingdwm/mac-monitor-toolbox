@@ -335,15 +335,20 @@ struct PowerSection: View {
                 metricCell("CPU", model.cpuMW.map(Fmt.watts) ?? "—", .orange)
                 metricCell("GPU", model.gpuMW.map(Fmt.watts) ?? "—", .green)
                 metricCell("ANE", model.powerFresh ? Fmt.watts(model.power?.aneMW ?? 0) : "—", .purple)
-                metricCell("合计", model.powerFresh ? Fmt.watts(model.power?.combinedMW ?? 0) : "—", .primary)
+                metricCell("芯片合计", model.chipMW.map(Fmt.watts) ?? "—", .primary)
             }
             HStack(spacing: 28) {
                 metricCell("CPU 频率", model.cpuMHz.map(Fmt.freq) ?? "—", .orange)
                 metricCell("GPU 频率", model.gpuMHz.map(Fmt.freq) ?? "—", .green)
                 metricCell("GPU 活跃", model.powerFresh ? "\(Int((model.power?.gpuActive ?? 0).rounded()))%" : "—", .primary)
             }
+            // 芯片合计 + 其他 = 整机
             if model.systemPower != nil {
-                metricCell("整机", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .purple)
+                HStack(spacing: 28) {
+                    metricCell("其他", model.otherPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .gray)
+                        .help("整机功率减去 CPU、GPU、ANE：内存、硬盘、风扇和芯片其余部分的功耗")
+                    metricCell("整机", model.systemPower.map { Fmt.watts(Int($0 * 1000)) } ?? "—", .purple)
+                }
             }
             if let clusters = model.power?.clusters, !clusters.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {

@@ -32,6 +32,9 @@ final class MonitorModel: ObservableObject {
     @Published private(set) var fans: [Int] = []
     /// 整机功率，单位 W；只有台式机的 SMC 里才有，没有时为 nil
     @Published private(set) var systemPower: Double?
+    /// 其他功率 = 整机功率 − CPU − GPU − ANE，也就是内存、硬盘、风扇和芯片其余部分的功耗，单位 W；
+    /// 整机功率或芯片功率缺一个时为 nil
+    @Published private(set) var otherPower: Double?
     /// CPU / GPU 温度，单位 °C
     @Published private(set) var cpuTempHistory: [HistoryPoint] = []
     @Published private(set) var gpuTempHistory: [HistoryPoint] = []
@@ -48,10 +51,22 @@ final class MonitorModel: ObservableObject {
     private let sensorQueue = DispatchQueue(label: "com.damowangking.powerbar.sensors", qos: .utility)
     private let sensorReader = ChipSensorReader()
     private var sensorReadPending = false
+    /// 传感器线程最近读到的一次整机功率。它是即时值，比 powermetrics 的采样（上一秒的平均值，还要晚一两秒才落盘）
+    /// 超前，所以每秒算"其他功率"时用的是上一秒读到的这个值，让几个数指的是同一段时间
+    private var latestSystemPower: Double?
+    /// 连续几秒因为两边读数对不上而沿用了上一秒的功率
+    private var heldPowerTicks = 0
+    /// "其他功率"一秒内的变化超过这么多瓦，就认为某一侧的读数出了偏差（比如整机反而比芯片小），这一秒沿用上一秒的读数
+    private static let maxOtherPowerJump = 60.0
+    /// 对不上最多沿用几秒；一直对不上就照实显示
+    private static let maxHeldPowerTicks = 2
 
     /// 守护进程数据失效时为 nil（界面显示 "—"）
     var cpuMW: Int? { powerFresh ? power?.cpuMW : nil }
     var gpuMW: Int? { powerFresh ? power?.gpuMW : nil }
+    /// 芯片合计 = CPU + GPU + ANE。不用 powermetrics 自己报的合计：满载时它偶尔会把那个数报错
+    ///（比如 CPU 62 W、GPU 68 W，合计却写成 63 W），自己加才和"其他功率"对得上
+    var chipMW: Int? { powerFresh ? power.map { $0.cpuMW + $0.gpuMW + $0.aneMW } : nil }
     var cpuMHz: Int? { powerFresh ? power?.cpuMHz : nil }
     var gpuMHz: Int? { powerFresh ? power?.gpuMHz : nil }
     /// 每个核心的频率；守护进程数据失效时为空
@@ -218,13 +233,16 @@ final class MonitorModel: ObservableObject {
             FileHandle.standardError.write(String(format: "tick %.3f bench %.3f qos %d\n", elapsed, bench, qos.rawValue).data(using: .utf8)!)
         }
 
-        if let reading = PowerReader.read() {
-            power = reading.sample
-            powerFresh = reading.isFresh
-        } else {
-            powerFresh = false
-        }
+        applyPower(PowerReader.read())
         trackStressPower(now: now)
+        if ProcessInfo.processInfo.environment["POWERBAR_DEBUG"] != nil {
+            // 外加这一秒显示的功率拆分：芯片三块、整机、其他，以及是不是沿用了上一秒
+            let text = String(format: "power cpu %d gpu %d ane %d comb %d pstr %@ other %@ held %d\n",
+                              cpuMW ?? -1, gpuMW ?? -1, power?.aneMW ?? -1, power?.combinedMW ?? -1,
+                              systemPower.map { String(format: "%.2f", $0) } ?? "-",
+                              otherPower.map { String(format: "%.2f", $0) } ?? "-", heldPowerTicks)
+            FileHandle.standardError.write(text.data(using: .utf8)!)
+        }
         append(HistoryPoint(time: now, value: Double(cpuMW ?? 0) / 1000), to: &cpuHistory)
         append(HistoryPoint(time: now, value: Double(gpuMW ?? 0) / 1000), to: &gpuHistory)
 
@@ -254,6 +272,31 @@ final class MonitorModel: ObservableObject {
         readSensors()
     }
 
+    /// 更新芯片功率（powermetrics）、整机功率和"其他功率"。几个数放在同一刻更新，
+    /// 屏幕上的 CPU + GPU + ANE + 其他 = 整机 始终成立
+    private func applyPower(_ reading: PowerReader.Reading?) {
+        guard let reading = reading else {
+            heldPowerTicks = 0
+            powerFresh = false
+            systemPower = latestSystemPower
+            otherPower = nil
+            return
+        }
+        let chip = Double(reading.sample.cpuMW + reading.sample.gpuMW + reading.sample.aneMW) / 1000
+        let other = latestSystemPower.map { $0 - chip }
+        // 守护进程的数据有效时才要求两边对得上：其他功率不能是负数，也不能一秒跳太多
+        let consistent = !reading.isFresh || (other.map { $0 >= 0 && abs($0 - (otherPower ?? $0)) <= Self.maxOtherPowerJump } ?? true)
+        if consistent || heldPowerTicks >= Self.maxHeldPowerTicks {
+            heldPowerTicks = 0
+            power = reading.sample
+            powerFresh = reading.isFresh
+            systemPower = latestSystemPower
+            otherPower = reading.isFresh ? other : nil
+        } else {
+            heldPowerTicks += 1
+        }
+    }
+
     /// 调试：固定的一段计算，返回耗时（毫秒）。结果用进校验和，编译器没法把循环省掉
     @inline(never) private static func benchmark() -> Double {
         let start = mach_absolute_time()
@@ -280,7 +323,8 @@ final class MonitorModel: ObservableObject {
         sensorReadPending = false
         sensors = reading.sensors
         fans = reading.fans
-        systemPower = reading.systemPower
+        // 某一秒没读到整机功率时沿用上一次的，免得界面闪成 "—"
+        latestSystemPower = reading.systemPower ?? latestSystemPower
         // 读不到的秒不记点，免得曲线掉到 0
         let now = Date()
         if let cpu = cpuTemp { append(HistoryPoint(time: now, value: cpu), to: &cpuTempHistory) }
