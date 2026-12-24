@@ -66,9 +66,11 @@ enum MemoryCompactor {
         var reason = "达到上限"
     }
 
-    /// 最多申请物理内存的比例；POWERBAR_COMPACT_CAP 环境变量可以在调试时调低
+    /// 最多申请物理内存的比例，夹在 5%…90% 之间；POWERBAR_COMPACT_CAP 环境变量可以在调试时调低
     static var capFraction: Double {
-        ProcessInfo.processInfo.environment["POWERBAR_COMPACT_CAP"].flatMap { Double($0) } ?? 0.5
+        let parsed = ProcessInfo.processInfo.environment["POWERBAR_COMPACT_CAP"].flatMap { Double($0) } ?? 0.5
+        // 环境变量写成 nan、inf、负数的话，往下换算成整数会直接崩
+        return parsed.isFinite ? min(max(parsed, 0.05), 0.9) : 0.5
     }
 
     static let chunkSize = 128 * 1024 * 1024

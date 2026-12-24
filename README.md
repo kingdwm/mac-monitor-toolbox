@@ -20,7 +20,7 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 
 ![菜单栏（深色外观）](Screenshots/menu-bar-dark.png)
 
-菜单栏空间不够时自动去掉各格的标签，只留读数（全部打开是 704 点，这样是 447 点；还不够就从网络、内存、整机…往前逐项收起）：
+菜单栏空间不够时自动去掉各格的标签，只留读数（全部打开是 882 点，这样是 577 点；还不够就从网络、内存、整机…往前逐项收起）：
 
 ![菜单栏（自动精简）](Screenshots/menu-bar-compact.png)
 
@@ -58,7 +58,7 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 
 要求 Apple 芯片的 Mac，macOS 13 或更新。
 
-1. **下载安装包**（推荐）：到 [Releases](https://github.com/kingdwm/mac-monitor-toolbox/releases) 下载 `PowerBar.dmg`，打开后把 PowerBar 拖进"应用程序"。如果不小心直接在镜像里双击运行了，App 会弹窗提议"安装到应用程序"，点一下即可，它会把自己复制过去并从新位置重新启动。
+1. **下载安装包**（推荐）：到 [Releases](https://github.com/kingdwm/mac-monitor-toolbox/releases) 下载 `PowerBar.dmg`，打开后把 PowerBar 拖进"应用程序"。如果不小心直接在镜像里双击运行了，App 会弹窗提议"安装到应用程序"，点一下即可，它会把自己复制过去并从新位置重新启动。旧版本还开着也没关系：它会先请旧版本退出（8 秒内不退就强制结束），再打开新的，不用自己去强制退出。
 2. **命令行**：`./install.sh`（编译、装到 `/Applications`、安装守护进程、启动）。
 3. 已经装过的话，`sh build.sh` 重新编译后把 `build/PowerBar.app` 拷到 `/Applications` 即可。
 
@@ -70,13 +70,13 @@ macOS 菜单栏 + 桌面窗口的实时监控：CPU/GPU 功率与频率（真实
 
 ## 检查更新
 
-PowerBar 启动 8 秒后会自动问一次 GitHub 上最新的发布版本，之后每 6 小时再问一次；也可以随时点右键菜单或程序菜单里的「检查更新…」。有新版本时：
+PowerBar 启动 8 秒后会自动问一次 GitHub 上最新的发布版本，之后每 6 小时再问一次；也可以随时点右键菜单或程序菜单里的「检查更新…」。连不上的话会隔一会儿再试（自动检查：30 秒、2 分钟、10 分钟后各一次；手动点的：1 秒、3 秒后各一次），所以刚登录、网络还没好的时候也不会白白错过这一次。有新版本时：
 
 - **主窗口**顶部出现一条提示：新版本号、更新说明的摘要，右边是「立即更新」「更新内容」「以后再说」；
 - **快捷面板**里多出一行「有新版本 vX.Y.Z」，点「更新」即可；
 - **右键菜单**里多一项「有新版本 vX.Y.Z…」，点了会先问一句（点了会重新启动 PowerBar）。
 
-点「立即更新」之后：下载发布页上附带的 `PowerBar.dmg` → 核对大小和 SHA-256，和 GitHub 记录的一致才继续 → 挂上镜像，核对里面确实是 PowerBar、版本号也对 → 把新的拷到正在运行的这份旁边 → 旧的挪开、新的顶上（顶不上就把旧的挪回来，一切照旧）→ 重新启动 PowerBar，并清掉旧包。主窗口本来没开着的话，重启以后也不打开。整个过程不弹管理员密码：替换的是你自己装的那份 App；守护进程（root）不会被改动，新版本要是改了采集脚本，主窗口的提示条会让你再点一次「重新安装守护进程」。
+点「立即更新」之后：下载发布页上附带的 `PowerBar.dmg`（断了会自动从头再下，最多两次）→ 核对大小和 SHA-256，和 GitHub 记录的一致才继续 → 挂上镜像，核对里面确实是 PowerBar、版本号也对 → 把新的拷到正在运行的这份旁边 → 旧的挪开、新的顶上（顶不上就把旧的挪回来，一切照旧）→ 重新启动 PowerBar，并清掉旧包。主窗口本来没开着的话，重启以后也不打开。整个过程不弹管理员密码：替换的是你自己装的那份 App；守护进程（root）不会被改动，新版本要是改了采集脚本，主窗口的提示条会让你再点一次「重新安装守护进程」。
 
 检查更新只连 GitHub：每个请求（包括跳转到它的资源服务器）发出之前都核对是 https、主机名在名单里，别的一律不连。请求里只有 PowerBar 的版本号，不带这台机器的任何信息。不想自动检查的话，在设置里关掉"自动检查更新"。
 
@@ -237,6 +237,8 @@ build/PowerBar.app/Contents/MacOS/PowerBar --smc               # 列出这台机
 build/PowerBar.app/Contents/MacOS/PowerBar --doctor            # 守护进程诊断：机器、文件、launchd、进程、数据、日志一项项查一遍
 POWERBAR_SELFTEST=1 build/PowerBar.app/Contents/MacOS/PowerBar  # 启动 3 秒后把面板、右键菜单、主窗口、悬浮窗各打开一次并打印状态（面板和菜单关掉后 PowerBar 是否还留在前台、没有主窗口时 ⌘Q 是否被挡住）
 POWERBAR_SELFTEST=popover build/PowerBar.app/Contents/MacOS/PowerBar --background  # 调试：把面板打开一直开着（量面板开着时的 CPU 占用）
+POWERBAR_SELFTEST=popover-cycle build/PowerBar.app/Contents/MacOS/PowerBar --background   # 调试：把面板打开、关掉 5 个来回，再试一次"关到一半又点开"，每次报一行（面板真的开了没有、关闭通知隔了多久才来、界面拆干净没有、这时占多少内存）。面板窗口是透明的，屏幕上看不见；POWERBAR_POPOVER_CYCLES=12 改成 12 个来回
+POWERBAR_SELFTEST=hud build/PowerBar.app/Contents/MacOS/PowerBar --background       # 调试：按设置里记下的位置造一个悬浮窗，报它实际落在哪；再挪两下，看位置是不是等停下来才记进设置
 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 8   # 后台采集 8 秒后把菜单栏（浅色/深色/按下）、右键菜单顶部的实时读数、主窗口、面板的两页、悬浮窗各渲染成 PNG（/tmp/pb.png、/tmp/pb-popover.png 等），并打印菜单栏读数和传感器读数
 POWERBAR_RENDER_SCALE=2 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 8   # 同上，出两倍图（README 里的菜单栏、面板图是这么来的）
 POWERBAR_RENDER_THEME=aurora POWERBAR_RENDER_SCALE=2 build/PowerBar.app/Contents/MacOS/PowerBar --render /tmp/pb 8   # 同上，摆出选了壁纸的样子（aurora / sunset / cyber / jade，或者 custom:/path/to.jpg 用自己的图）；只在这一次渲染里生效，不会写进设置
@@ -263,7 +265,7 @@ tail -f /usr/local/var/powerbar/powerd.err                     # 守护进程日
 
 守护进程脚本不用 root 也能测：`POWERBARD_OUT_DIR=/tmp/powerbar-test POWERBARD_POWERMETRICS=/path/to/假的-powermetrics /bin/sh daemon/powerbar-powerd.sh`——把 `powermetrics` 换成一个会报错退出、或者输出假采样的脚本，就能看它怎么换采样器、怎么记状态。写这两个 shell 脚本时注意：系统自带的 bash 在某些语言环境下，会把紧跟在 `$变量` 后面的中文字节也当成变量名的一部分，变量后面是中文时要写 `${变量}`。
 
-注意：直接从 `build/` 目录或挂载的 DMG 里运行 App（包括上面的自检、`--render` 和 `--window-shot`），系统会把那个路径也登记成一个应用，"应用"界面里就可能找不到正式安装的那份。测试完记得清理：
+注意：直接从 `build/` 目录或挂载的 DMG 里运行 App（包括上面的自检、`--render` 和 `--window-shot`），系统会把那个路径也登记成一个应用，"应用"界面里就可能找不到正式安装的那份。测试完记得清理（开机自启不受影响：只有正式装着的那份挪了位置、旧位置已经没有了，它才会跟着改）：
 
 ```sh
 LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -289,3 +291,8 @@ LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchService
 - **别在类的初始化函数里给同一个属性赋第二次值**：SwiftUI 用的那类"赋值时顺手存进设置"的属性（`didSet` 里写 UserDefaults），在 `init` 里所有属性都有值以后再赋第二次，`didSet` 会照常触发。v0.5.6 开发时"截图用的壁纸"就这样被写进了真实的设置里，一打开 App 壁纸就换了。调试用的覆盖值要先算好，最后只赋一次。
 - **离屏渲染画不了系统控件**：`ImageRenderer` 渲染 SwiftUI 视图时，输入框（`TextField`）会变成一块黄色，开关在没勾选时颜色也不对。面板、菜单栏这类没有输入框的界面用它没问题；主窗口的截图用 `--window-shot`，那是让窗口自己真画一遍。
 - 内存"已用"= App 内存 + 联动 + 已压缩（活动监视器口径：App 内存扣掉了可清除页，可清除页算在文件缓存里），文件缓存和空闲另列；`top` 的 used 会把缓存算进去，所以数字更大。
+- **快捷面板关掉以后，界面是拆掉的**（v0.5.7）：以前面板里的界面在 App 启动时就建好、一直留着。面板关着的时候，里面的视图照样订阅每秒的读数，那个看不见的窗口跟着每秒重排一遍：开过一次面板以后，只留菜单栏的 CPU 占用从约 0.7% 涨到 2.7%（开着放了一整天是 4%–5%），内存从 20 MB 涨到 250 MB，再也回不去。现在界面每次打开时现建，关掉就拆，关掉以后回到 20 MB 左右。拆的时机有讲究：`popoverDidClose` 是关闭动画放完以后才来的（实测晚半秒多），再挪到下一轮 run loop 去拆，不会在收尾的过程中动它。另外"手快连点两下菜单栏"（关到一半又点开）时，系统的 `show` 会先等关闭走完，关闭通知回来时面板明明开着，状态却被清掉了（菜单栏不高亮、里面的实时读数停住）；所以正在关的那半秒里不直接打开，记下来，等关闭通知来了再开。
+- **更新失败会隔一会儿再试**（v0.5.7）：GitHub 的连接时通时断。点"检查更新"连不上的话，1 秒、3 秒后各再试一次；开机时的自动检查连不上（刚登录网络还没好很常见），30 秒、2 分钟、10 分钟后各再试一次，不用再等 6 小时；下载断了从头再下，最多两次。没连上网、被 GitHub 限制查询次数、404 这类重试也没用的，直接报原因。"更新没成功"的提示现在可以点"知道了"收起来。
+- **悬浮窗的位置**（v0.5.7）：记下的位置要是落在屏幕外面（换了显示器、改了分辨率），回到默认位置，不会开着却找不到；拖动时不再每挪一下就往设置里写一次，等停下来再记。
+- **自定义壁纸**（v0.5.7）：最长边压到 2560 像素，按像素算而不是按"点"算（标着 144 dpi 的 5120 像素高清图，在系统眼里只有 2560"点"，以前就这样绕过了上限）；让图像引擎在解码时直接缩好，不用先把整张原图读进内存。图片解不开、存不下来会弹窗说明，不再悄悄什么都不发生。
+- **从下载的安装镜像里直接双击运行时，为什么以前不弹"安装到应用程序"**（v0.5.7 修）：从网上下载的镜像带着系统的隔离标记，双击里面的 App 时，系统并不是真的从 `/Volumes/…` 里运行它，而是先挪到一个随机的只读位置（App Translocation，路径里有一段 `/AppTranslocation/`）再运行。以前只认 `/Volumes/` 开头的路径，所以本机打的镜像（没有隔离标记）里测试一直是好的，真正下载来的镜像永远认不出来，只能手动替换、再强制退出旧的。现在两种位置都认。另外，没打包、直接运行的程序文件（不是完整的 App）读不到自己的版本号，以前显示成"？"，还会提示"有新版本"、下载完却没法安装；现在显示"开发版"，也不提示更新。

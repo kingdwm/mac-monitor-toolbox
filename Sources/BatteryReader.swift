@@ -125,6 +125,8 @@ final class BatteryReader {
         }
         service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         smcBatteryVerified = nil
+        // SMC 上有没有充电功率的键也重新探一次：头一回探的时候要是 SMC 正连不上，会被记成"没有"
+        hasSMCDcIn = nil
     }
 
     /// 读一次电池和充电功率；复用已打开的 SMC 连接以获取 1 Hz 实时直流输入功率。

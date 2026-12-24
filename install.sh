@@ -15,7 +15,8 @@ else
 fi
 
 pkill -x PowerBar 2>/dev/null || true
-rm -rf "$DEST/PowerBar.app" "$HOME/Applications/PowerBar.app"
+# 只动这一次要装进去的那个位置。以前连 ~/Applications 里的一份也一起删，用户放在那儿的东西就这么没了
+rm -rf "$DEST/PowerBar.app"
 cp -R build/PowerBar.app "$DEST/PowerBar.app"
 
 sudo /bin/sh daemon/install-daemon

@@ -60,7 +60,8 @@ final class ChipSensorReader {
 
     private static let keyPSTR = SMCReader.code("PSTR")
 
-    private let smc = SMCReader()
+    /// 启动时要是没连上 SMC，唤醒以后再试一次（见 handleWake）
+    private var smc = SMCReader()
     /// 仅在 SMC 没有温度传感器时才延迟初始化，避免无谓的 dlopen / dlsym
     private lazy var hid = HIDSensorReader()
     private let batteryReader = BatteryReader()
@@ -77,9 +78,24 @@ final class ChipSensorReader {
 
     /// 休眠唤醒后刷新 SMC 与电池句柄，避免休眠归来传感器卡死或读数为 nil
     func handleWake() {
-        _ = smc?.reconnect()
+        if smc == nil {
+            smc = SMCReader()
+        } else {
+            _ = smc?.reconnect()
+        }
         batteryReader.reconnect()
         consecutiveFailures = 0
+        if entries.isEmpty {
+            // 头一回没找到传感器（或者那时连不上 SMC）：趁这次重连再找一遍
+            discovered = false
+        } else {
+            // "有没有整机功率、有几个风扇"重新问一遍：头一回问的时候 SMC 正忙的话，答案会被记成"没有"
+            hasPSTR = smc?.hasKey("PSTR") ?? false
+            let fanCount = min(Int(smc?.value("FNum") ?? 0), 8)
+            if fanCount > 0 || fanCodes.isEmpty {
+                fanCodes = (0..<fanCount).map { SMCReader.code("F\($0)Ac") }
+            }
+        }
     }
 
     /// 读一轮。full 为 false 时仅读取核心抽样传感器（约 14 个键，省去 65%+ 内核调用），

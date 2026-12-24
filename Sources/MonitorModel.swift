@@ -508,6 +508,11 @@ final class MonitorModel: ObservableObject {
                     if lt != rt { return lt > rt }
                     return lhs.name < rhs.name
                 }
+        } else {
+            // 刚启动或者刚唤醒：没有上一秒的快照可比。这一秒的网速记 0，别把睡着以前的旧读数再记进曲线一次
+            netIn = 0
+            netOut = 0
+            interfaces = []
         }
         append(value: netIn, at: now, to: &netInHistory)
         append(value: netOut, at: now, to: &netOutHistory)

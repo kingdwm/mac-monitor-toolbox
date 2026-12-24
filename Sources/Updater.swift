@@ -3,18 +3,21 @@ import Combine
 import CryptoKit
 import Foundation
 
-/// 程序自己的信息，显示在"关于"面板和主窗口底部
+/// 程序自己的信息，显示在"关于"面板和主窗口底部。
+/// 直接运行编译出来的程序文件（没有打包、没有 Info.plist）时读不到版本号：写成"开发版"，别写成一个问号
 enum AppInfo {
     static let author = "king大魔王"
     static let repository = "kingdwm/mac-monitor-toolbox"
     static let homepage = URL(string: "https://github.com/\(repository)")!
-    static var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?" }
-    static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?" }
+    static var isBundled: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+    static var version: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版" }
+    static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—" }
 }
 
 /// 更新过程中的各种失败，message 是给用户看的那一句
 enum UpdateError: Error {
     case network(String)
+    case offline
     case rateLimited
     case http(Int)
     case badData
@@ -26,6 +29,7 @@ enum UpdateError: Error {
     var message: String {
         switch self {
         case .network(let text): return "连不上 GitHub（\(text)）。稍后再试，或者到发布页面手动下载。"
+        case .offline: return "现在没有连上网。连上以后再试，或者到发布页面手动下载。"
         case .rateLimited: return "GitHub 那边暂时限制了查询次数，过一小时再试。"
         case .http(let code): return "GitHub 返回了 \(code)。到发布页面手动下载吧。"
         case .badData: return "GitHub 返回的内容看不懂。到发布页面手动下载吧。"
@@ -33,6 +37,22 @@ enum UpdateError: Error {
         case .unexpectedBundle: return "安装包里的 PowerBar 和要更新的版本对不上，没有安装。"
         case .mountFailed(let text): return "安装镜像打不开（\(text)）。"
         case .cannotReplace(let text): return "没法替换正在运行的这份 PowerBar（\(text)）。到发布页面手动下载后，拖进\"应用程序\"替换。"
+        }
+    }
+
+    /// 把系统的网络错误分一分：没连上网和一般的网络抖动不一样，前者马上重试没有用
+    static func from(_ error: Error) -> UpdateError {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain, failure.code == NSURLErrorNotConnectedToInternet { return .offline }
+        return .network(failure.localizedDescription)
+    }
+
+    /// 隔一会儿再试有没有希望：网络抖一下、GitHub 临时出错值得再试；没网、被限制查询次数就不用试了
+    var worthRetrying: Bool {
+        switch self {
+        case .network: return true
+        case .http(let code): return code == 408 || code >= 500
+        default: return false
         }
     }
 }
@@ -105,7 +125,7 @@ final class Updater: NSObject, ObservableObject {
         lastChecked = UserDefaults.standard.object(forKey: Self.checkedKey) as? Date
         super.init()
         // 上次查到有新版本的话，不等网络，先把它显示出来
-        if let release = Self.storedRelease, Self.isNewer(release.numbers, than: Self.current) {
+        if let release = Self.storedRelease, Self.isUpdate(release.numbers) {
             phase = .available(release)
             lastRelease = release
         }
@@ -136,6 +156,12 @@ final class Updater: NSObject, ObservableObject {
             if x != y { return x > y }
         }
         return false
+    }
+
+    /// GitHub 上的这个版本对"正在运行的这一份"算不算更新。自己是什么版本都不知道时（没打包、直接运行的程序文件）
+    /// 不算：不然它会提示"有新版本"、下载完却没法安装（2026-12-24 一个这样跑起来的测试实例真被点了更新）
+    static func isUpdate(_ numbers: [Int]) -> Bool {
+        !current.isEmpty && isNewer(numbers, than: current)
     }
 
     // MARK: - 状态
@@ -217,19 +243,54 @@ final class Updater: NSObject, ObservableObject {
             }
             return
         }
+        // 新的一轮：排在后面的旧重试（见 finishCheck）就此作废。
+        // 手动检查期间界面上一直是"正在检查…"，等重试时又点一次的话，失败以后要回到的是更早的那个样子
+        if manual, case .checking = phase {} else { manualCheckOrigin = phase }
+        checkGeneration += 1
+        attemptCheck(manual: manual, announce: announce, attempt: 0,
+                     previous: manual ? manualCheckOrigin : phase, generation: checkGeneration)
+    }
+
+    /// 这一手动检查开始之前 phase 是什么
+    private var manualCheckOrigin: Phase = .idle
+
+    /// 这几轮重试的编号。重试是排在后面过一会儿才跑的，期间用户又点了"检查更新"的话，旧的那次重试就不跑了
+    private var checkGeneration = 0
+
+    /// 问 GitHub 一次。GitHub 的连接时通时断，失败以后隔一会儿再试：用户点的等一两秒就重试，
+    /// 自动检查的（比如刚登录时网络还没连上）等得久一些。每一组是每次重试前等几秒，试完为止
+    private static let quickRetryDelays: [TimeInterval] = [1, 3]
+    private static let autoRetryDelays: [TimeInterval] = [30, 120, 600]
+    /// 安装包才 1 MB 多，断了就从头再下一遍（比续传省事），最多再试这么几次
+    private static let downloadRetryDelays: [TimeInterval] = [1, 3]
+
+    private func attemptCheck(manual: Bool, announce: Bool, attempt: Int, previous: Phase, generation: Int) {
         checking = true
-        let previous = phase
         if manual { phase = .checking }
         let request = URLRequest(url: Self.latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         Self.apiSession.dataTask(with: request) { [weak self] data, response, error in
             let outcome = Self.parse(data: data, response: response, error: error)
-            DispatchQueue.main.async { self?.finishCheck(outcome, manual: manual, announce: announce, previous: previous) }
+            DispatchQueue.main.async {
+                self?.finishCheck(outcome, manual: manual, announce: announce, previous: previous, attempt: attempt, generation: generation)
+            }
         }.resume()
     }
 
-    private func finishCheck(_ outcome: Outcome, manual: Bool, announce: Bool, previous: Phase) {
+    private func finishCheck(_ outcome: Outcome, manual: Bool, announce: Bool, previous: Phase, attempt: Int, generation: Int) {
         checking = false
-        // 问没问成都记下时间，设置里显示"上次检查"
+        // 自动检查失败后只在开关还开着时重试
+        if case .failed(let failure) = outcome, failure.worthRetrying,
+           attempt < ((manual || announce) ? Self.quickRetryDelays : Self.autoRetryDelays).count,
+           manual || announce || Settings.checkUpdates {
+            let delay = ((manual || announce) ? Self.quickRetryDelays : Self.autoRetryDelays)[attempt]
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, generation == self.checkGeneration, !self.isBusy, !self.checking else { return }
+                // 用户点的检查，等着重试的这几秒界面上还是"正在检查…"（phase 没动过）
+                self.attemptCheck(manual: manual, announce: announce, attempt: attempt + 1, previous: previous, generation: generation)
+            }
+            return
+        }
+        // 问完了记下时间，设置里显示"上次检查"
         let now = Date()
         lastChecked = now
         UserDefaults.standard.set(now, forKey: Self.checkedKey)
@@ -246,14 +307,14 @@ final class Updater: NSObject, ObservableObject {
             persist(nil)
             phase = .upToDate(tag)
             if announce { presentAlert("已是最新版本", "PowerBar \(AppInfo.version) 已经是最新版本。") }
-        case .failed(let message):
+        case .failed(let failure):
             // 自动检查失败就不出声，保持原样（原来提示着有新版本就接着提示）
             if manual {
-                phase = .failed(message)
+                fail(failure.message, restoring: previous)
             } else {
                 phase = previous
             }
-            if announce { presentAlert("检查更新失败", message) }
+            if announce { presentAlert("检查更新失败", failure.message) }
         }
     }
 
@@ -261,7 +322,7 @@ final class Updater: NSObject, ObservableObject {
     enum Outcome {
         case available(Release)
         case upToDate(String)
-        case failed(String)
+        case failed(UpdateError)
     }
 
     private static var latestURL: URL { URL(string: "https://api.github.com/repos/\(AppInfo.repository)/releases/latest")! }
@@ -283,19 +344,19 @@ final class Updater: NSObject, ObservableObject {
 
     /// 把 GitHub 的回答整理成"有新版本 / 已是最新 / 失败"
     private static func parse(data: Data?, response: URLResponse?, error: Error?) -> Outcome {
-        if let error { return .failed(UpdateError.network(error.localizedDescription).message) }
-        guard let http = response as? HTTPURLResponse else { return .failed(UpdateError.badData.message) }
+        if let error { return .failed(UpdateError.from(error)) }
+        guard let http = response as? HTTPURLResponse else { return .failed(.badData) }
         switch http.statusCode {
         case 200: break
-        case 403, 429: return .failed(UpdateError.rateLimited.message)
-        default: return .failed(UpdateError.http(http.statusCode).message)
+        case 403, 429: return .failed(.rateLimited)
+        default: return .failed(.http(http.statusCode))
         }
         guard let data, let json = try? JSONDecoder().decode(ReleaseJSON.self, from: data),
-              let numbers = parseVersion(json.tag_name) else { return .failed(UpdateError.badData.message) }
+              let numbers = parseVersion(json.tag_name) else { return .failed(.badData) }
         // 页面地址和安装包地址必须是这个项目自己的页面：别的地址一概不认
         guard let page = URL(string: json.html_url), Hosts.isAllowed(page),
-              page.path.hasPrefix("/\(AppInfo.repository)/releases/") else { return .failed(UpdateError.badData.message) }
-        guard isNewer(numbers, than: current) else { return .upToDate(json.tag_name) }
+              page.path.hasPrefix("/\(AppInfo.repository)/releases/") else { return .failed(.badData) }
+        guard isUpdate(numbers) else { return .upToDate(json.tag_name) }
         var asset: Release.Asset?
         for item in json.assets where item.name == "PowerBar.dmg" {
             guard let url = URL(string: item.browser_download_url), Hosts.isAllowed(url),
@@ -309,7 +370,7 @@ final class Updater: NSObject, ObservableObject {
     /// 不走界面，直接问一次并等结果（命令行 --check-update 用）
     func checkNow() -> Outcome {
         let request = URLRequest(url: Self.latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        var outcome: Outcome = .failed("没有结果")
+        var outcome: Outcome = .failed(.network("没有结果"))
         let semaphore = DispatchSemaphore(value: 0)
         Self.apiSession.dataTask(with: request) { data, response, error in
             outcome = Self.parse(data: data, response: response, error: error)
@@ -417,13 +478,23 @@ final class Updater: NSObject, ObservableObject {
     func downloadAndInstall() {
         guard !isBusy, let release = available ?? lastRelease else { return }
         guard let asset = release.asset else {
-            phase = .failed("这个版本没有附带安装包（PowerBar.dmg），请到发布页面手动下载。")
+            fail("这个版本没有附带安装包（PowerBar.dmg），请到发布页面手动下载。")
             return
         }
         guard !AppRelocator.isRunningFromDiskImage else {
-            phase = .failed("现在是从安装镜像里运行的，没法原地更新。把 PowerBar 拖进\"应用程序\"以后再试。")
+            fail("现在是从安装镜像里运行的，没法原地更新。把 PowerBar 拖进\"应用程序\"以后再试。")
             return
         }
+        // 没打包、直接运行的程序文件不是一个 App，"原地替换"会把程序文件所在的文件夹当成 App 换掉
+        guard AppInfo.isBundled else {
+            fail("这份 PowerBar 不是一个完整的 App（是直接运行的程序文件），没法原地更新。")
+            return
+        }
+        startDownload(of: asset, release: release, attempt: 0)
+    }
+
+    private func startDownload(of asset: Release.Asset, release: Release, attempt: Int) {
+        downloadAttempt = attempt
         phase = .downloading(0)
         cancelledByUser = false
         let transfer = Transfer()
@@ -435,12 +506,30 @@ final class Updater: NSObject, ObservableObject {
         })
     }
 
+    /// 这一下下载是第几次（从 0 数）：断了重试时加一
+    private var downloadAttempt = 0
+
     func cancelDownload() {
         guard case .downloading = phase, let release = lastRelease else { return }
         cancelledByUser = true
         transfer?.cancel()
         // 取消的回调还会回来一次，那时 cancelledByUser 已经立起来了，不会再改状态
         phase = .available(release)
+    }
+
+    /// 进入"没成功"的状态，记下失败之前是什么样子（提示收起来时回到那里）。
+    /// 正在下载、正在安装的时候失败，之前的"样子"由调用的人说；已经处在"没成功"里又失败一次，保留更早的那个
+    private func fail(_ message: String, restoring previous: Phase? = nil) {
+        if case .failed = phase {} else { beforeFailure = previous ?? phase }
+        phase = .failed(message)
+    }
+
+    private var beforeFailure: Phase = .idle
+
+    /// 失败的提示看过了，收起来：回到失败之前的样子（原来提示着有新版本就接着提示）
+    func clearFailure() {
+        guard case .failed = phase else { return }
+        phase = beforeFailure
     }
 
     /// 上一次没装成，再试一次
@@ -454,11 +543,24 @@ final class Updater: NSObject, ObservableObject {
         transfer = nil
         if cancelledByUser { return }
         guard let file else {
-            phase = .failed((error as? UpdateError)?.message ?? UpdateError.network(error?.localizedDescription ?? "未知原因").message)
+            // GitHub 的连接时通时断，下载断了很常见：安装包才 1 MB 多，隔一两秒从头再下一遍，多试两次往往就过了。
+            // 等的这几秒界面上还是"正在下载 0%"，"取消"照常可用（取消以后排在下面的重试就不跑了）
+            let failure = (error as? UpdateError) ?? UpdateError.from(error ?? URLError(.unknown))
+            if failure.worthRetrying, downloadAttempt < Self.downloadRetryDelays.count {
+                let attempt = downloadAttempt
+                phase = .downloading(0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.downloadRetryDelays[attempt]) { [weak self] in
+                    guard let self, case .downloading = self.phase, !self.cancelledByUser,
+                          let asset = release.asset else { return }
+                    self.startDownload(of: asset, release: release, attempt: attempt + 1)
+                }
+                return
+            }
+            fail(failure.message, restoring: .available(release))
             return
         }
         guard let asset = release.asset else {
-            phase = .failed("这个版本没有附带安装包（PowerBar.dmg），请到发布页面手动下载。")
+            fail("这个版本没有附带安装包（PowerBar.dmg），请到发布页面手动下载。", restoring: .available(release))
             return
         }
         phase = .installing
@@ -468,7 +570,7 @@ final class Updater: NSObject, ObservableObject {
                 DispatchQueue.main.async { self?.relaunch(removing: old) }
             } catch {
                 DispatchQueue.main.async {
-                    self?.phase = .failed((error as? UpdateError)?.message ?? "安装时出了错：\(error)")
+                    self?.fail((error as? UpdateError)?.message ?? "安装时出了错：\(error)", restoring: .available(release))
                 }
             }
         }
@@ -514,6 +616,8 @@ final class Updater: NSObject, ObservableObject {
         do {
             try fileManager.copyItem(at: source, to: staging)
         } catch {
+            // 拷了一半失败的也清掉，别在"应用程序"里留下一个看不见的半截 App
+            try? fileManager.removeItem(at: staging)
             throw UpdateError.cannotReplace("没法往 \(parent.path) 里写：\(error.localizedDescription)")
         }
         do {
@@ -526,8 +630,13 @@ final class Updater: NSObject, ObservableObject {
             try fileManager.moveItem(at: staging, to: destination)
         } catch {
             // 新的没顶上，把旧的挪回去，一切照旧
-            try? fileManager.moveItem(at: old, to: destination)
             try? fileManager.removeItem(at: staging)
+            do {
+                try fileManager.moveItem(at: old, to: destination)
+            } catch {
+                // 极少发生：新的没放到位，旧的也挪不回去。旧的那份还在 oldPath，要把它在哪说清楚
+                throw UpdateError.cannotReplace("没法把新的放到位，旧的那份也没能挪回来。它还在 \(old.path)，把它改名为 PowerBar.app 放回 \(parent.path)。系统提示：\(error.localizedDescription)")
+            }
             throw UpdateError.cannotReplace("没法把新的放到位：\(error.localizedDescription)")
         }
         return old
@@ -548,7 +657,7 @@ final class Updater: NSObject, ObservableObject {
             NSApp.terminate(nil)
         } else {
             try? FileManager.default.removeItem(at: old)
-            phase = .failed("新版本已经装好，但没能自动重新启动。退出 PowerBar 再打开一次就行。")
+            fail("新版本已经装好，但没能自动重新启动。退出 PowerBar 再打开一次就行。", restoring: .idle)
         }
     }
 

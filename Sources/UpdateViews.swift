@@ -97,12 +97,19 @@ struct UpdateBanner: View {
                     .lineLimit(6)
             }
             Spacer()
-            if updater.lastRelease?.asset != nil {
-                Button("重试") { updater.retry() }
-                    .buttonStyle(.borderedProminent)
+            VStack(alignment: .trailing, spacing: 8) {
+                if updater.lastRelease?.asset != nil {
+                    Button("重试") { updater.retry() }
+                        .buttonStyle(.borderedProminent)
+                }
+                HStack(spacing: 4) {
+                    Button("发布页面") { updater.openReleasePage() }
+                        .help("在浏览器里打开发布页面，手动下载 PowerBar.dmg")
+                    // 这条提示以前关不掉：检查更新失败一次，它会一直挂在主窗口和面板里
+                    Button("知道了") { updater.clearFailure() }
+                        .help("收起这条提示，回到原来的样子；以后照常检查更新")
+                }
             }
-            Button("打开发布页面") { updater.openReleasePage() }
-                .help("在浏览器里打开发布页面，手动下载 PowerBar.dmg")
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.12)))
@@ -152,6 +159,14 @@ struct UpdateNotice: View {
                     }
                     Button("发布页面") { updater.openReleasePage() }
                         .buttonStyle(SoftButtonStyle())
+                    Spacer(minLength: 0)
+                    // 这条提示以前关不掉：检查更新失败一次，它会一直挂在面板里
+                    Button { updater.clearFailure() } label: {
+                        Image(systemName: "xmark").font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                    .help("收起这条提示，回到原来的样子；以后照常检查更新")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

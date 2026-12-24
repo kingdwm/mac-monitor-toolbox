@@ -121,6 +121,7 @@ enum NetworkReader {
 
     /// 64 位计数器不会回绕：new < old 表示网卡重启/重建重置了计数，按新值算增量而非回绕。
     /// 仅回退 32 位路径时做 32 位回绕保护（若跳变超过 2 GB 也视为接口重置）。
+    /// 调用的一方保证 new 和 old 来自同一种计数（都是 64 位或都是 32 位），见 diff
     static func delta(_ new: UInt64, _ old: UInt64, is64Bit: Bool = true) -> UInt64 {
         if new >= old { return new - old }
         if is64Bit { return new }
@@ -141,7 +142,10 @@ enum NetworkReader {
 
         for sample in new {
             guard let previous = oldByName[sample.name] else { continue }
-            let use64 = sample.is64Bit && previous.is64Bit
+            // 这一下和上一下用的不是同一种计数（64 位的 sysctl 偶尔失败、那一下退回 32 位的 getifaddrs，或者反过来）：
+            // 两个数对不上，硬比出来的会是几个 GB 的假流量。这一秒的增量记 0，下一秒就又对上了
+            guard sample.is64Bit == previous.is64Bit else { continue }
+            let use64 = sample.is64Bit
             let inDelta = delta(sample.inBytes, previous.inBytes, is64Bit: use64)
             let outDelta = delta(sample.outBytes, previous.outBytes, is64Bit: use64)
             fallbackInSum &+= inDelta

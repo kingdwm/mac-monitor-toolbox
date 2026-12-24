@@ -29,8 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// 正在把界面画成图片（两种方式都算）：这时不出网、不占程序坞
     private var isCapturing: Bool { renderRequest != nil || windowShot != nil }
 
-    /// 调试：POWERBAR_DEBUG 设了就往 stderr 写一行，看启动走到哪一步了
-    private static func trace(_ text: String) {
+    /// 调试：POWERBAR_DEBUG 设了就往 stderr 写一行，看启动走到哪一步了（AppRelocator 也用它）
+    static func trace(_ text: String) {
         guard ProcessInfo.processInfo.environment["POWERBAR_DEBUG"] != nil else { return }
         FileHandle.standardError.write("trace \(String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))) \(text)\n".data(using: .utf8)!)
     }
@@ -144,6 +144,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 if mode == "popover" {
                     controller.debugShowPopover()
+                } else if mode == "popover-cycle" {
+                    // 面板开关几个来回：要真的开得出来，关掉以后界面要拆干净、内存不涨（屏幕上看不见面板）
+                    controller.debugPopoverCycles(Int(ProcessInfo.processInfo.environment["POWERBAR_POPOVER_CYCLES"] ?? "") ?? 5)
+                } else if mode == "hud" {
+                    controller.debugHUDFrame()
                 } else if mode == "1" {
                     controller.selfTest()
                 } else if mode == "status" {

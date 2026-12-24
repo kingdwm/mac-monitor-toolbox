@@ -86,8 +86,8 @@ enum CLI {
             print(release.asset.map { "安装包：\($0.url.absoluteString)（\($0.size) 字节）" } ?? "这个版本没有附带安装包")
         case .upToDate(let tag):
             print("已是最新版本（当前 \(AppInfo.version)，GitHub 上最新的是 \(tag)）")
-        case .failed(let message):
-            print("检查更新失败：\(message)")
+        case .failed(let failure):
+            print("检查更新失败：\(failure.message)")
             exit(1)
         }
         exit(0)

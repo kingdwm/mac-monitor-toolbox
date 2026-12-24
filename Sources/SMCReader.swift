@@ -62,8 +62,8 @@ final class SMCReader {
     private static let typeFpe2 = code("fpe2")
 
     private var conn: io_connect_t = 0
-    /// 键的类型和长度不会变，查过一次后缓存（包括不存在的键，存 nil 避免每秒重复向内核查询）
-    private var keyInfo: [UInt32: KeyInfo?] = [:]
+    /// 键的类型和长度不会变，查到过一次就缓存。查不到的不缓存，见 info(for:)
+    private var keyInfo: [UInt32: KeyInfo] = [:]
 
     init?() {
         guard SMCKeyData.isLayoutValid else { return nil }
@@ -104,7 +104,7 @@ final class SMCReader {
         String(bytes: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xff) }, encoding: .ascii) ?? ""
     }
 
-    /// 检查一个键在当前机器的 SMC 中是否存在（结果会缓存）
+    /// 检查一个键在当前机器的 SMC 中是否存在
     func hasKey(_ key: String) -> Bool {
         guard key.utf8.count == 4, conn != 0 else { return false }
         return info(for: Self.code(key)) != nil
@@ -138,8 +138,13 @@ final class SMCReader {
             }
             switch info.type {
             case Self.typeFlt, Self.typeIoft:
+                // Apple 芯片上的浮点键是小端的。按这个键自己的长度解码：4 字节是 Float32，8 字节是 Float64
+                if size >= 8 {
+                    let double = buffer.loadUnaligned(as: Double.self)
+                    guard double.isFinite else { return nil }
+                    return double
+                }
                 guard size >= 4 else { return nil }
-                // Apple 芯片上的浮点键是小端 Float32
                 let float = buffer.loadUnaligned(as: Float32.self)
                 guard float.isFinite else { return nil }
                 return Double(float)
@@ -222,6 +227,8 @@ final class SMCReader {
         return keys
     }
 
+    /// 查不到不记下来：SMC 偶尔会忙一下、或者刚唤醒时连不上，那一下的失败要是记成了"没有这个键"，
+    /// 整机功率、风扇这些读数要等到下次重连才回来。缺的键每次多问一句内核，花不了多少时间
     private func info(for code: UInt32) -> KeyInfo? {
         if let cached = keyInfo[code] {
             return cached
@@ -230,7 +237,6 @@ final class SMCReader {
         input.key = code
         input.data8 = Command.readKeyInfo.rawValue
         guard let output = call(&input), output.result == 0, output.keySize > 0, output.keySize <= 32 else {
-            keyInfo[code] = .some(nil)
             return nil
         }
         let entry = KeyInfo(size: output.keySize, type: output.keyType)

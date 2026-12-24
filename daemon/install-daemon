@@ -20,11 +20,11 @@ say() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG" >&2
 }
 
-started=$(date +%s)
 # 日志只追加，太大了就清空重来（一次安装十几行，64 KB 够记几百次）
 if [ -f "$LOG" ] && [ "$(stat -f %z "$LOG")" -gt 65536 ]; then
     : > "$LOG"
 fi
+
 say "===== 开始安装：系统 $(sw_vers -productVersion) $(uname -m)，来源 ${SRC} ====="
 
 install -o root -g wheel -m 755 "$SRC/powerbar-powerd.sh" /usr/local/lib/powerbar/powerbar-powerd.sh
@@ -95,7 +95,10 @@ if [ "$loaded" -eq 0 ]; then
     exit 1
 fi
 
-# 等它写出新的采样，正常两三秒。只认安装开始之后更新的文件：旧版本留下的 power.json 不算数
+# 等它写出新的采样，正常两三秒。只认加载成功之后更新的文件：旧版本留下的 power.json 不算数。
+# 这个时刻要在这儿取，不能在脚本开头取：卸旧服务最长要等 40 秒，这期间旧守护进程还在往 power.json 里写，
+# 拿开头的时刻去比，新守护进程一个采样都没写也会当成"已经有数据"
+started=$(date +%s)
 modified=0
 attempt=0
 while [ "$attempt" -lt 24 ]; do
@@ -110,8 +113,16 @@ if [ "$modified" -ge "$started" ]; then
     say "===== 安装完成：守护进程 ${LABEL} 已加载，已经写出新的采样 ====="
 else
     say "守护进程已加载，但 12 秒内没有写出新的采样。运行情况："
-    cat "$OUT_DIR/daemon.status" 2>/dev/null | tee -a "$LOG" >&2 || say "（没有 daemon.status）"
+    if [ -f "$OUT_DIR/daemon.status" ]; then
+        cat "$OUT_DIR/daemon.status" | tee -a "$LOG" >&2
+    else
+        say "（没有 daemon.status）"
+    fi
     say "错误日志的最后几行："
-    tail -n 5 "$OUT_DIR/powerd.err" 2>/dev/null | tee -a "$LOG" >&2 || true
+    if [ -f "$OUT_DIR/powerd.err" ]; then
+        tail -n 5 "$OUT_DIR/powerd.err" | tee -a "$LOG" >&2
+    else
+        say "（没有 powerd.err）"
+    fi
     say "===== 安装完成，但没有数据：用 PowerBar --doctor 看详情 ====="
 fi

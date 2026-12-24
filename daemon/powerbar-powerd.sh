@@ -70,10 +70,15 @@ sampler_name() {
     esac
 }
 
-# 错误日志超过 1 MB 就清空，免得一直出错时越写越大
-if [ -f "$OUT_DIR/powerd.err" ] && [ "$(stat -f %z "$OUT_DIR/powerd.err")" -gt 1048576 ]; then
-    : > "$OUT_DIR/powerd.err"
-fi
+# 错误日志超过 1 MB 就清空，免得一直出错时越写越大。启动时看一次，以后每次 powermetrics 退出重来时再看一眼
+# （一直出错时这个循环每隔几秒到 30 秒转一圈，每圈写两三行；只在启动时看的话，跑上几个星期就没数了）
+trim_error_log() {
+    if [ -f "$OUT_DIR/powerd.err" ] && [ "$(stat -f %z "$OUT_DIR/powerd.err")" -gt 1048576 ]; then
+        : > "$OUT_DIR/powerd.err"
+        log "错误日志超过 1 MB，已清空"
+    fi
+}
+trim_error_log
 
 log "守护进程启动（pid $$），采样器档位 ${level}：$(sampler_name "$level")"
 write_status "$(sampler_name "$level")" 0 "$(sample_count)" starting
@@ -97,6 +102,7 @@ restarts=0
 failures=0
 # powermetrics 意外退出时等一会儿重启；正常情况下它一直运行，不会走到这里
 while true; do
+    trim_error_log
     set -- "$POWERMETRICS"
     case "$level" in
         0) set -- "$@" --samplers cpu_power,gpu_power,thermal ;;

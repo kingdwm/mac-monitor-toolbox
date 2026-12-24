@@ -38,9 +38,8 @@ struct PowerSample: Equatable {
 /// 读取 root 守护进程（powerbar-powerd）写出的功率/频率 JSON。
 /// Apple 芯片的 CPU/GPU 功率只有 root 的 powermetrics 能读到，所以由守护进程采样、这里只读文件。
 enum PowerReader {
-    static var path: String {
-        ProcessInfo.processInfo.environment["POWERBAR_POWER_FILE"] ?? "/usr/local/var/powerbar/power.json"
-    }
+    private static let pathOverride = ProcessInfo.processInfo.environment["POWERBAR_POWER_FILE"]
+    static var path: String { pathOverride ?? "/usr/local/var/powerbar/power.json" }
 
     /// 守护进程每秒写一次，超过这个时长没更新就当作失效
     static let maxAge: TimeInterval = 5

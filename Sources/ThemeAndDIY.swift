@@ -284,7 +284,7 @@ final class ThemeStore: ObservableObject {
         }
     }
 
-    /// 弹出系统文件面板选择自定义壁纸图片；在后台等比缩放到最大边 2560px 并缓存到 Application Support
+    /// 弹出系统文件面板选择自定义壁纸图片；在后台等比缩放到最长边 2560 像素并缓存到 Application Support
     func pickCustomWallpaper() {
         let panel = NSOpenPanel()
         panel.title = "选择 PowerBar 自定义壁纸"
@@ -300,15 +300,24 @@ final class ThemeStore: ObservableObject {
     func importWallpaper(from sourceURL: URL) {
         let fileName = sourceURL.lastPathComponent
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let sourceImage = NSImage(contentsOf: sourceURL) else { return }
-            let scaled = Self.downscale(sourceImage, maxDimension: 2560)
+            // 解不开图、存不下来都要说出来。以前是悄悄什么都不发生，看着就像"点了没反应"
+            guard let scaled = Self.decodeWallpaper(from: sourceURL) else {
+                Self.showWallpaperError("打不开“\(fileName)”。换一张 JPG、PNG、HEIC 或 WebP 试试。")
+                return
+            }
             let destURL = Self.wallpaperStorageURL
             let dir = destURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if let tiff = scaled.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff),
-               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) {
-                try? jpeg.write(to: destURL, options: .atomic)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard let tiff = scaled.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try jpeg.write(to: destURL, options: .atomic)
+            } catch {
+                Self.showWallpaperError("这张壁纸存不下来（\(error.localizedDescription)。先用四套预设，或者换一张图试试。")
+                return
             }
             DispatchQueue.main.async {
                 self.wallpaperImage = scaled
@@ -349,20 +358,28 @@ final class ThemeStore: ObservableObject {
         hiddenDashboardCards = []
     }
 
-    /// 限制壁纸像素尺寸，防止超大 4K/8K 原图拖慢渲染或暴涨内存
-    private static func downscale(_ image: NSImage, maxDimension: CGFloat) -> NSImage {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return image }
-        let longest = max(size.width, size.height)
-        guard longest > maxDimension else { return image }
-        let ratio = maxDimension / longest
-        let target = NSSize(width: (size.width * ratio).rounded(), height: (size.height * ratio).rounded())
-        let result = NSImage(size: target)
-        result.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: NSRect(origin: .zero, size: target), from: NSRect(origin: .zero, size: size), operation: .copy, fraction: 1)
-        result.unlockFocus()
-        return result
+    /// 解码一张壁纸，最长边压到 maxPixels 像素以内。上限按像素算，不按"点"算：标着 144 dpi 的高清图，
+    /// 5120 像素在系统眼里只有 2560"点"，按点算就绕过了上限。让图像引擎在解码时就直接缩好，
+    /// 不用先把整张原图读进内存。解不了的图返回 nil
+    private static func decodeWallpaper(from url: URL, maxPixels: Int = 2560) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+              ] as CFDictionary) else { return nil }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+
+    private static func showWallpaperError(_ text: String) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "这张图用不了"
+            alert.informativeText = text
+            RunLoop.main.perform(inModes: [.common]) { alert.runModal() }
+        }
     }
 }
 
@@ -380,9 +397,9 @@ struct WallpaperBackdrop: View {
                     wallpaperContent(size: geo.size)
                         .blur(radius: theme.wallpaperBlur)
                         .scaleEffect(theme.wallpaperBlur > 0 ? 1.06 : 1.0)
-                    // 遮罩层：暗色外观用深色压暗，浅色外观用柔和压暗/透亮平衡，保证前景玻璃卡片对比度清晰
+                    // 压暗层：保证前景玻璃卡片上的字看得清
                     Rectangle()
-                        .fill((colorScheme == .dark ? Color.black : Color.black).opacity(theme.wallpaperDim))
+                        .fill(Color.black.opacity(theme.wallpaperDim))
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .clipped()

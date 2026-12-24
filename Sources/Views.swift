@@ -167,8 +167,28 @@ final class SettingsStore: ObservableObject {
 /// 注意：不要给每秒都在变的读数加动画——试过数字滚动（contentTransition(.numericText)），面板开着时 CPU 占用
 /// 从 3% 涨到 20% 以上，看着还一卡一卡的，用户明确说普通刷新就行。
 enum Motion {
-    static let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || RenderMode.isActive
-    static let ui: Animation? = reduced ? nil : .easeOut(duration: 0.18)
+    static var reduced: Bool = {
+        _ = observers // 先把监听挂上（static 只在头一回用到时才初始化）
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || RenderMode.isActive
+    }()
+    static var ui: Animation? = reduced ? nil : .easeOut(duration: 0.18)
+
+    private static func refresh() {
+        reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || RenderMode.isActive
+        ui = reduced ? nil : .easeOut(duration: 0.18)
+    }
+
+    /// 用户在系统设置里改了"减弱动态效果"要跟着变。以前这个值只在启动时读一次，改了设置要重启 PowerBar 才管用；
+    /// 现在收到系统的通知时重读一遍，平时还是不去问系统。两个通知是同一件事的两种播报，哪个先到都一样
+    private static let observers: [NSObjectProtocol] = {
+        let handler: (Notification) -> Void = { _ in refresh() }
+        return [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main, using: handler),
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.accessibility.reduce.motion.status"), object: nil, queue: .main, using: handler),
+        ]
+    }()
 }
 
 /// 读数的文字：每秒直接换成新数字

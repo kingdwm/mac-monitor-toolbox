@@ -142,10 +142,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         canvas.onClick = { [weak self] in self?.statusItemClicked() }
         canvas.onRightClick = { [weak self] in self?.showContextMenu() }
 
-        popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState,
-                                                                                  updater: .shared, theme: .shared) { [weak self] in
-            self?.showDashboard()
-        })
+        // 面板里的界面不在这里建：每次打开时现建，关掉就拆（见 showPopover 和 popoverDidClose）
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
@@ -173,7 +170,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let moved = note.object as? NSWindow else { return }
             if moved === hud {
-                UserDefaults.standard.set(NSStringFromRect(moved.frame), forKey: Settings.hudFrameKey)
+                scheduleHUDFrameSave()
             } else if moved === canvas.window {
                 // 系统挪动了菜单栏项（放不下了，或者又放得下了），马上看一眼
                 scheduleAdapt()
@@ -505,7 +502,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     // MARK: - 点击
 
     private func statusItemClicked() {
-        if popover.isShown {
+        if closePending {
+            // 手快，关到一半又点了一下。这时候直接叫它打开，系统会先把关闭走完，关闭通知回来时面板的状态就被弄乱了
+            // （面板开着，菜单栏却不高亮，里面的实时读数也停了）。所以先记下来，等关闭通知来了再打开
+            reopenRequested = true
+        } else if popover.isShown {
             popover.performClose(nil)
         } else {
             showPopover()
@@ -513,22 +514,74 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func showPopover() {
+        // 同上：正在关的时候不在这里打开，由 popoverDidClose 接手
+        if closePending {
+            reopenRequested = true
+            return
+        }
         rememberFrontmostApp()
         model.beginDetailObservation()
+        // 界面每次打开时现建。关着的时候要是把它留着，里面的视图照样订阅每秒的读数，
+        // 这个看不见的窗口也就跟着每秒重排一遍，CPU 和内存从此回不去（实测关掉面板以后 CPU 从 0.75% 涨到 2.7%，内存从 21 MB 到 240 MB）
+        if popover.contentViewController == nil {
+            popover.contentViewController = NSHostingController(rootView: PopoverView(model: model, settings: settings, state: panelState,
+                                                                                       updater: .shared, theme: .shared) { [weak self] in
+                self?.showDashboard()
+            })
+        }
         fitPopover(force: true)
         canvas.highlighted = true
         panelState.prepareToShow()
         panelState.shown = true
+        // 调试（POWERBAR_SELFTEST=popover-cycle）：不做出场动画，打开以后窗口是透明的，见下面
+        let animate = popover.animates
+        if debugHiddenPopover { popover.animates = false }
         popover.show(relativeTo: canvas.bounds, of: canvas, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.becomeKey()
+        popover.animates = animate
+        if debugHiddenPopover, let window = popover.contentViewController?.view.window {
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+        } else {
+            popover.contentViewController?.view.window?.becomeKey()
+        }
+    }
+
+    /// 面板开始关了（点菜单栏、点面板外面都会走到这里），关闭通知还没来。这中间有半秒多的动画
+    private var closePending = false
+    /// 关的过程里又被点了菜单栏：关完这一下接着打开
+    private var reopenRequested = false
+
+    func popoverWillClose(_ notification: Notification) {
+        closePending = true
     }
 
     func popoverDidClose(_ notification: Notification) {
+        debugCloseCount += 1
+        closePending = false
         canvas.highlighted = false
         panelState.shown = false
         model.endDetailObservation()
         restoreActivation()
+        if let started = debugCloseStarted { debugCloseLatency = CACurrentMediaTime() - started }
+        // 把界面拆掉，里面的视图才不再跟着每秒的读数重排。这个通知是关闭动画放完以后才来的（实测晚半秒多），
+        // 再挪到下一轮 run loop，别在关闭的收尾过程中动它
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.popover.contentViewController = nil
+        }
+        // 关到一半又点了菜单栏的：现在关完了，接着打开（排在上面拆界面那一步之后）
+        if reopenRequested {
+            reopenRequested = false
+            DispatchQueue.main.async { [weak self] in self?.showPopover() }
+        }
     }
+
+    /// 调试（POWERBAR_SELFTEST=popover-cycle）：面板打开以后透明、不接收鼠标事件，屏幕上看不见它
+    private var debugHiddenPopover = false
+    /// 调试：调试程序什么时候开始关面板、隔了多久才收到关闭通知、收到了几个
+    private var debugCloseStarted: TimeInterval?
+    private var debugCloseLatency: TimeInterval?
+    private var debugCloseCount = 0
 
     /// 按内容重新量面板的尺寸。force 时面板还没打开也要量
     private func fitPopover(force: Bool = false) {
@@ -678,7 +731,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     // MARK: - 桌面悬浮窗
 
+    /// "设置变了"的通知里会调到它，所以里面不能再同步往设置里写：写会同步再发一次通知，通知又调回它，
+    /// 一圈套一圈，一秒钟内栈溢出崩溃（v0.5.7 开发时真崩了才发现）。要写就挪到下一轮 run loop
     private func syncHUD() {
+        guard !syncingHUD else { return }
+        syncingHUD = true
+        defer { syncingHUD = false }
         if Settings.hud {
             if hud == nil { hud = makeHUD() }
             hud?.orderFrontRegardless()
@@ -687,6 +745,81 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             panel.orderOut(nil)
             panel.close()
             hud = nil
+            // 拖完马上就关的话，攒着的那次保存要补上，不然最后停的位置没记下来
+            if let timer = hudFrameSaveTimer {
+                timer.invalidate()
+                hudFrameSaveTimer = nil
+                let frame = panel.frame
+                let key = Settings.hudFrameKey
+                DispatchQueue.main.async { UserDefaults.standard.set(NSStringFromRect(frame), forKey: key) }
+            }
+        }
+    }
+
+    private var syncingHUD = false
+
+    /// 拖悬浮窗时系统每挪一下都发一次通知。每一下都往设置里写，会连带触发一串重排、还不停地写磁盘：
+    /// 攒着，等半秒没再动才写一次
+    private func scheduleHUDFrameSave() {
+        hudFrameSaveTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in self?.saveHUDFrameNow() }
+        RunLoop.main.add(timer, forMode: .common)
+        hudFrameSaveTimer = timer
+    }
+
+    private var hudFrameSaveTimer: Timer?
+
+    /// 只从定时器里调（拖动停下半秒以后）：这时写设置不怕套通知
+    private func saveHUDFrameNow() {
+        hudFrameSaveTimer?.invalidate()
+        hudFrameSaveTimer = nil
+        guard let panel = hud else { return }
+        UserDefaults.standard.set(NSStringFromRect(panel.frame), forKey: Settings.hudFrameKey)
+    }
+
+    /// 窗口框至少有一半要落在某块屏幕的可用范围里，才算"在屏幕上"；返回挪回屏幕里的位置，完全在屏幕外时为 nil
+    static func keptOnScreen(_ frame: NSRect, visibleFrames: [NSRect]) -> NSRect? {
+        for visible in visibleFrames {
+            let overlap = frame.intersection(visible)
+            guard !overlap.isNull, overlap.width >= frame.width / 2, overlap.height >= frame.height / 2 else { continue }
+            var fixed = frame
+            fixed.origin.x = min(max(fixed.minX, visible.minX), visible.maxX - fixed.width)
+            fixed.origin.y = min(max(fixed.minY, visible.minY), visible.maxY - fixed.height)
+            return fixed
+        }
+        return nil
+    }
+
+    /// 调试用：POWERBAR_SELFTEST=hud。按设置里记下的位置造一个悬浮窗，报它实际落在哪；
+    /// 再挪两下，看位置是不是等停下来才记、拖完马上关掉时最后的位置有没有记下来
+    func debugHUDFrame() {
+        let saved = UserDefaults.standard.string(forKey: Settings.hudFrameKey) ?? "(没记过)"
+        let key = Settings.hudFrameKey
+        // 悬浮窗开关默认是关的：先打开，测完恢复成原来的样子
+        let wasOn = Settings.hud
+        Settings.hud = true
+        syncHUD()
+        Self.after(0.6) {
+            let frame = self.hud?.frame ?? .zero
+            let onScreen = Self.keptOnScreen(frame, visibleFrames: NSScreen.screens.map(\.visibleFrame)) != nil
+            FileHandle.standardError.write("hud 记下的位置=\(saved) 实际落在=\(NSStringFromRect(frame)) 在屏幕上=\(onScreen ? 1 : 0) 屏幕=\(NSScreen.screens.map { NSStringFromRect($0.visibleFrame) })\n".data(using: .utf8)!)
+            self.hud?.setFrameOrigin(NSPoint(x: frame.minX - 100, y: frame.minY))
+            Self.after(0.15) {
+                let soon = UserDefaults.standard.string(forKey: key) ?? "(还没记)"
+                self.hud?.setFrameOrigin(NSPoint(x: frame.minX - 200, y: frame.minY))
+                Self.after(0.15) {
+                    let soon2 = UserDefaults.standard.string(forKey: key) ?? "(还没记)"
+                    Settings.hud = false
+                    // 关悬浮窗时补写的那一次排在下一轮 run loop，隔一小会儿再读
+                    Self.after(0.3) {
+                        let afterClose = UserDefaults.standard.string(forKey: key) ?? "(还没记)"
+                        let text = "hud 挪动后 0.15 秒设置里=\(soon)\n  再挪一次 0.15 秒后设置里=\(soon2)（应和上一行一样，还没记）\n  挪完马上关掉以后设置里=\(afterClose)（应是最后的位置，x 比一开始少 200）\n"
+                        FileHandle.standardError.write(text.data(using: .utf8)!)
+                        Settings.hud = wasOn
+                        exit(0)
+                    }
+                }
+            }
         }
     }
 
@@ -700,13 +833,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     private func makeHUD() -> NSPanel {
+        let visibleFrames = NSScreen.screens.map(\.visibleFrame)
         var frame = NSRect.zero
         if let saved = UserDefaults.standard.string(forKey: Settings.hudFrameKey) {
             frame = NSRectFromString(saved)
         }
-        if frame == .zero {
-            let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            frame = NSRect(x: screen.maxX - 300, y: screen.maxY - 290, width: 250, height: 250)
+        // 记着的位置要是不成形，或者落在屏幕外面（换了显示器、改了分辨率），就回到默认位置：
+        // 不然悬浮窗开着，人却找不到它
+        let usable = frame.width >= 100 && frame.height >= 60 ? Self.keptOnScreen(frame, visibleFrames: visibleFrames) : nil
+        if let usable {
+            frame = usable
+        } else {
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            frame = Self.keptOnScreen(NSRect(x: screen.maxX - 300, y: screen.maxY - 290, width: 250, height: 250), visibleFrames: visibleFrames)
+                ?? NSRect(x: screen.maxX - 300, y: screen.maxY - 290, width: 250, height: 250)
         }
 
         let panel = NSPanel(contentRect: frame, styleMask: [.nonactivatingPanel, .fullSizeContentView, .borderless], backing: .buffered, defer: false)
@@ -898,6 +1038,80 @@ final class StatusBarController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             let text = "popover shown=\(self.popover.isShown ? 1 : 0) active=\(NSApp.isActive ? 1 : 0)\n"
             FileHandle.standardError.write(text.data(using: .utf8)!)
         }
+    }
+
+    /// 调试用：POWERBAR_SELFTEST=popover-cycle。把面板打开、关掉，来回几次，每次报一行：面板是不是真的开了、
+    /// 尺寸、开始关到收到关闭通知隔了多久、界面拆没拆干净（上一个界面控制器释放了没有）、这时进程占多少内存。
+    /// 面板窗口是透明的也不接收鼠标事件，屏幕上看不见，不耽误正在用这台电脑的人。
+    /// 面板关掉以后界面要是没拆干净，内存会一次比一次多
+    func debugPopoverCycles(_ count: Int = 5) {
+        FileHandle.standardError.write("popover-cycle 开始：内存=\(Self.memoryFootprintMB())MB\n".data(using: .utf8)!)
+        func cycle(_ index: Int) {
+            debugCloseStarted = nil
+            debugCloseLatency = nil
+            debugHiddenPopover = true
+            showPopover()
+            debugHiddenPopover = false
+            weak let previousHost = popover.contentViewController
+            let shownRightAway = popover.isShown
+            let sizeRightAway = popover.contentSize
+            Self.after(0.6) {
+                let shown = self.popover.isShown
+                let size = self.popover.contentSize
+                self.debugCloseStarted = CACurrentMediaTime()
+                self.debugCloseCount = 0
+                self.popover.performClose(nil)
+                Self.after(1.5) {
+                    let released = previousHost == nil
+                    let tornDown = self.popover.contentViewController == nil
+                    let line = String(format: "popover-cycle %d/%d 刚打开时开着=%d 半秒后还开着=%d 打开时尺寸=%.0fx%.0f 半秒后=%.0fx%.0f 关闭通知=%d个 延迟=%.0fms 界面已拆=%d 旧界面已释放=%d 内存=%.1fMB\n",
+                                      index, count, shownRightAway ? 1 : 0, shown ? 1 : 0, sizeRightAway.width, sizeRightAway.height, size.width, size.height,
+                                      self.debugCloseCount, (self.debugCloseLatency ?? -1) * 1000,
+                                      tornDown ? 1 : 0, released ? 1 : 0, Self.memoryFootprintMB())
+                    FileHandle.standardError.write(line.data(using: .utf8)!)
+                    if index < count { cycle(index + 1) } else { self.reopenMidClose() }
+                }
+            }
+        }
+        cycle(1)
+    }
+
+    /// 调试用：面板关到一半又点开（手快连点两下菜单栏）。这时它应该照常开着，状态也记着"开着"
+    private func reopenMidClose() {
+        debugHiddenPopover = true
+        showPopover()
+        Self.after(0.12) {
+            self.debugCloseCount = 0
+            self.popover.performClose(nil)
+            Self.after(0.12) { self.showPopover() }
+            Self.after(1.5) {
+                let shown = self.popover.isShown
+                let state = self.panelState.shown
+                let highlighted = self.canvas.highlighted
+                let lateCloses = self.debugCloseCount
+                self.debugCloseCount = 0
+                self.popover.performClose(nil)
+                Self.after(1.5) {
+                    let line = String(format: "popover-cycle 关到一半又打开：1.5 秒后面板开着=%d 状态记着打开=%d 菜单栏高亮=%d 这期间来的关闭通知=%d；再关掉以后的关闭通知=%d 界面已拆=%d 内存=%.1fMB\n",
+                                      shown ? 1 : 0, state ? 1 : 0, highlighted ? 1 : 0, lateCloses, self.debugCloseCount,
+                                      self.popover.contentViewController == nil ? 1 : 0, Self.memoryFootprintMB())
+                    FileHandle.standardError.write(line.data(using: .utf8)!)
+                    exit(0)
+                }
+            }
+        }
+    }
+
+    /// 这个进程此刻占着的物理内存，和"活动监视器"里"内存"那一栏是同一个数
+    private static func memoryFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: natural_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
     }
 
     /// 调试用：验证菜单栏、下拉面板、右键菜单、主窗口和悬浮窗都能正常构建，
